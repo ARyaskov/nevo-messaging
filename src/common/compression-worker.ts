@@ -62,7 +62,7 @@ function getPool(size: number): PooledWorker[] {
       const job = pending.get(msg.id)
       if (!job) return
       pending.delete(msg.id)
-      if (msg.ok) job.resolve(new Uint8Array(msg.data))
+      if (msg.ok) job.resolve(msg.data)
       else {
         const err = new Error(msg.err) as Error & { code?: string }
         if (msg.code) err.code = msg.code

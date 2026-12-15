@@ -48,14 +48,19 @@ function detachBuffers(value: unknown, depth = 0): unknown {
     }
     return value
   }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) value[i] = detachBuffers(value[i], depth + 1)
-    return value
-  }
   if (typeof value === "object") {
-    for (const k of Object.keys(value as object)) {
-      ;(value as Record<string, unknown>)[k] = detachBuffers((value as Record<string, unknown>)[k], depth + 1)
+    // Copy only the path to a detached slice. Never write into the caller's DTO.
+    let copy: Record<string, unknown> | undefined
+    const record = value as Record<string, unknown>
+    for (const k of Object.keys(record)) {
+      const item = record[k]
+      if (!item || typeof item !== "object") continue
+      const detached = detachBuffers(item, depth + 1)
+      if (detached === item) continue
+      copy ??= Array.isArray(value) ? (value.slice() as unknown as Record<string, unknown>) : { ...record }
+      copy[k] = detached
     }
+    return copy ?? value
   }
   return value
 }

@@ -20,6 +20,9 @@ import {
   SubscriptionOptions,
   DiscoveryAnnouncement,
   Codec,
+  JsonCodec,
+  MessagePackCodec,
+  FastJsonStringifyCodec,
   NevoLogger,
   ClientRuntime,
   type ClientCallOptions,
@@ -212,9 +215,22 @@ export class NevoKafkaClient implements OnModuleDestroy {
     return encoding !== "identity" ? { "content-encoding": encoding } : undefined
   }
 
-  private decodePayload<T = any>(data: Uint8Array | Buffer | string, encoding?: string): T | Promise<T> {
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data as any)
-    return this.runtime.decode<T>(buf, encoding)
+  private toKafkaBuffer(bytes: Uint8Array): Buffer {
+    const encode = this.codec.encode
+    // These encoders return stable bytes. Preserve the protective copy for
+    // custom codecs that reuse a scratch buffer between calls.
+    if (encode !== JsonCodec.prototype.encode && encode !== MessagePackCodec.prototype.encode && encode !== FastJsonStringifyCodec.prototype.encode) {
+      return Buffer.from(bytes)
+    }
+    return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  }
+
+  private decodePayload<T = any>(data: Uint8Array | string, encoding?: string): T | Promise<T> {
+    if (typeof data === "string") return this.runtime.decode<T>(Buffer.from(data, "utf8"), encoding)
+    const decode = this.codec.decode
+    const readOnly =
+      decode === JsonCodec.prototype.decode || decode === MessagePackCodec.prototype.decode || decode === FastJsonStringifyCodec.prototype.decode
+    return this.runtime.decode<T>(readOnly ? data : Buffer.from(data), encoding)
   }
 
   private ensureServiceRegistered(serviceName: string): string {
@@ -242,12 +258,12 @@ export class NevoKafkaClient implements OnModuleDestroy {
           this.kafkaClient
             .send<any>(topic, {
               key: request.uuid,
-              value: Buffer.from(request.payload),
+              value: this.toKafkaBuffer(request.payload),
               headers: this.toKafkaHeaders(request.encoding)
             })
             .pipe(timeout(opts?.timeoutMs ?? this.timeoutMs))
         )
-        return typeof response === "string" || response instanceof Uint8Array ? await this.decodePayload(response as any) : response
+        return typeof response === "string" || response instanceof Uint8Array ? await this.decodePayload(response) : response
       }
     })
   }
@@ -264,7 +280,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
         await lastValueFrom(
           this.kafkaClient.emit(topic, {
             key: opts?.partitionKey ?? request.uuid,
-            value: Buffer.from(request.payload),
+            value: this.toKafkaBuffer(request.payload),
             headers: this.toKafkaHeaders(request.encoding)
           })
         )
@@ -322,7 +338,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
       if (count > 0 && bytes + messageBytes > maxBytes) await flush()
       let messages = byTopic.get(topic)
       if (!messages) byTopic.set(topic, (messages = []))
-      messages.push({ key, value: Buffer.from(enc.value), headers })
+      messages.push({ key, value: this.toKafkaBuffer(enc.value), headers })
       bytes += messageBytes
       if (++count === maxMessages) await flush()
     }
@@ -353,12 +369,14 @@ export class NevoKafkaClient implements OnModuleDestroy {
     const normalized = this.ensureServiceRegistered(serviceName)
     const topic = `${normalized}${DEFAULT_SUBSCRIPTION_SUFFIX}`
     const { key, value, encoding } = await this.encodeRequest(method, params, "sub", opts)
-    await lastValueFrom(this.kafkaClient.emit(topic, { key, value: Buffer.from(value), headers: this.toKafkaHeaders(encoding) }))
+    await lastValueFrom(this.kafkaClient.emit(topic, { key, value: this.toKafkaBuffer(value), headers: this.toKafkaHeaders(encoding) }))
   }
 
   async broadcast(method: string, params: unknown, opts?: { version?: string; headers?: Record<string, string> }): Promise<void> {
     const { key, value, encoding } = await this.encodeRequest(method, params, "broadcast", opts)
-    await lastValueFrom(this.kafkaClient.emit(DEFAULT_BROADCAST_TOPIC, { key, value: Buffer.from(value), headers: this.toKafkaHeaders(encoding) }))
+    await lastValueFrom(
+      this.kafkaClient.emit(DEFAULT_BROADCAST_TOPIC, { key, value: this.toKafkaBuffer(value), headers: this.toKafkaHeaders(encoding) })
+    )
   }
 
   private async waitForSubscriptionRetry(attempt: number, heartbeat: EachMessagePayload["heartbeat"]): Promise<void> {
@@ -641,7 +659,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
         }
         void this.discoveryProducer?.send({
           topic: DEFAULT_DISCOVERY_TOPIC,
-          messages: [{ key: announcement.instanceId, value: Buffer.from(this.codec.encode(announcement)) }]
+          messages: [{ key: announcement.instanceId, value: this.toKafkaBuffer(this.codec.encode(announcement)) }]
         })
       }, this.discoveryHeartbeatIntervalMs)
       if (typeof this.discoveryTimer.unref === "function") this.discoveryTimer.unref()

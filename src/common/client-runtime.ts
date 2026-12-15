@@ -3,7 +3,8 @@ import type { IdempotencyMode, MessageMeta, MessageRequest, MessageType, Transpo
 import { ErrorCode } from "./error-code"
 import { MessagingError } from "./errors"
 import { getDefaultLogger, NevoLogger } from "./logger"
-import { Codec, getCodec, getDefaultCodec } from "./codec"
+import { FastJsonStringifyCodec } from "./fast-json-codec"
+import { Codec, getCodec, getDefaultCodec, JsonCodec, MessagePackCodec } from "./codec"
 import { CircuitBreakerRegistry } from "./circuit-breaker"
 import { resolveRetryOptions, withRetry, ResolvedRetryOptions } from "./retry"
 import {
@@ -27,6 +28,8 @@ import { getDevToolsBus, DevToolsBus, publishClientEvent } from "./devtools"
 import { uuidv7 } from "./uuid"
 import { applyResilience, InvocationBudget, type CompiledResilience } from "./resilience-runtime"
 import { resolveOutboundChainId } from "./chain-context"
+
+const EMPTY_PAYLOAD = new Uint8Array(0)
 
 export interface ClientCallOptions {
   version?: string
@@ -88,6 +91,8 @@ export interface ClientRuntimeOptions {
   fallbackCodec?: () => Codec
   /** False when the wire format carries no content-encoding marker; compression is then forced off. */
   compressionCapable?: boolean
+  /** The transport serializes the envelope itself (Socket.IO). */
+  objectTransport?: boolean
 }
 
 export type EnvelopeSender = (request: EncodedRequest, attempt: number, signal?: AbortSignal) => Promise<unknown>
@@ -124,6 +129,7 @@ export class ClientRuntime {
   readonly circuitBreaker: CircuitBreakerRegistry
   readonly retryOptions: ResolvedRetryOptions
   readonly compression: ResolvedCompressionOptions
+  private readonly objectTransport: boolean
   private readonly traceEnabled: boolean
   private readonly labelCache = new Map<string, Record<string, string>>()
   readonly tracer: NevoTracer
@@ -141,6 +147,7 @@ export class ClientRuntime {
 
   constructor(options: TransportClientOptions | undefined, runtime: ClientRuntimeOptions) {
     const opts = options ?? {}
+    this.objectTransport = runtime.objectTransport === true
     this.transport = runtime.transport
     this.timeoutMs = (opts["timeoutMs"] as number | undefined) ?? opts.timeout ?? 20000
     this.debug = opts.debug === true
@@ -200,7 +207,16 @@ export class ClientRuntime {
     return method.includes("@") ? method : formatMethod(method, opts?.version || this.defaultVersion)
   }
 
-  private assertOutboundSize(raw: Uint8Array): void {
+  private encodeOwned(envelope: MessageRequest): Uint8Array {
+    const raw = this.codec.encode(envelope)
+    this.assertOutboundSize(raw)
+    const fn = this.codec.encode
+    return fn === JsonCodec.prototype.encode || fn === MessagePackCodec.prototype.encode || fn === FastJsonStringifyCodec.prototype.encode
+      ? raw
+      : new Uint8Array(raw)
+  }
+
+  private assertOutboundSize(raw: { byteLength: number }): void {
     if (raw.byteLength > this.maxPayloadBytes) {
       throw new MessagingError(ErrorCode.PAYLOAD_TOO_LARGE, {
         message: `Payload size ${raw.byteLength}B exceeds ${this.maxPayloadBytes}B`,
@@ -219,8 +235,7 @@ export class ClientRuntime {
     const meta = this.buildMeta(type, opts)
     const versioned = this.versionedMethod(method, opts)
     const envelope: MessageRequest = { uuid, method: versioned, params, meta }
-    const raw = this.codec.encode(envelope)
-    this.assertOutboundSize(raw)
+    const raw = this.encodeOwned(envelope)
     const compressed = maybeCompress(raw, this.compression)
     meta.contentEncoding = compressed.encoding
     this.observeOutbound(compressed.data.byteLength)
@@ -232,12 +247,34 @@ export class ClientRuntime {
     const meta = this.buildMeta(type, opts)
     const versioned = this.versionedMethod(method, opts)
     const envelope: MessageRequest = { uuid, method: versioned, params, meta }
-    const raw = this.codec.encode(envelope)
-    this.assertOutboundSize(raw)
+    const raw = this.encodeOwned(envelope)
     const compressed = await maybeCompressAsync(raw, this.compression)
     meta.contentEncoding = compressed.encoding
     this.observeOutbound(compressed.data.byteLength)
     return { envelope, payload: compressed.data, uuid, method: versioned, meta, encoding: compressed.encoding }
+  }
+
+  private prepare(method: string, params: unknown, type: MessageType, opts: ClientCallOptions): EncodedRequest | Promise<EncodedRequest> {
+    if (!this.objectTransport) return this.encode(method, params, type, opts)
+    const uuid = uuidv7()
+    const meta = this.buildMeta(type, opts)
+    const versioned = this.versionedMethod(method, opts)
+    meta.contentEncoding = "identity"
+    const envelope = { uuid, method: versioned, params, meta }
+    // Size the JSON envelope and binary attachments without allocating a codec buffer.
+    let bytes = 0
+    const text = JSON.stringify(envelope, function (this: Record<string, unknown>, key, value) {
+      const original = this[key]
+      if (ArrayBuffer.isView(original) || original instanceof ArrayBuffer) {
+        bytes += original.byteLength
+        return null
+      }
+      return value
+    })
+    bytes += Buffer.byteLength(text)
+    this.assertOutboundSize({ byteLength: bytes })
+    this.observeOutbound(bytes)
+    return { uuid, meta, method: versioned, envelope, payload: EMPTY_PAYLOAD, encoding: "identity" }
   }
 
   encode(method: string, params: unknown, type: MessageType, opts?: ClientCallOptions & { uuid?: string }): EncodedRequest | Promise<EncodedRequest> {
@@ -329,7 +366,7 @@ export class ClientRuntime {
             if (signal?.aborted) {
               throw new MessagingError(ErrorCode.CANCELLED, { message: `Request to ${serviceName}.${method} was aborted before dispatch` })
             }
-            request = await this.encode(method, params, "query", {
+            request = await this.prepare(method, params, "query", {
               ...opts,
               idempotencyKey: retryIdemKey,
               headers: { ...(opts?.headers ?? {}), "nevo-attempt": String(attempt) }
@@ -412,7 +449,7 @@ export class ClientRuntime {
               throw new MessagingError(ErrorCode.CANCELLED, { message: `Emit to ${serviceName}.${method} was aborted before dispatch` })
             }
             if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientAttempts, labels)
-            const request = await this.encode(method, params, spec.type ?? "emit", { ...opts, idempotencyKey: idemKey })
+            const request = await this.prepare(method, params, spec.type ?? "emit", { ...opts, idempotencyKey: idemKey })
             await send(request, attempt, signal)
           } catch (raw) {
             throw mapError ? mapError(raw) : raw

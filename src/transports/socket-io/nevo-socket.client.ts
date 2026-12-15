@@ -38,7 +38,7 @@ export class NevoSocketClient {
   constructor(serviceUrls: Record<string, string>, options?: NevoSocketClientOptions) {
     this.serviceUrls = new Map(Object.entries(serviceUrls).map(([k, v]) => [k.toLowerCase(), v]))
     // socket.io serializes the envelope itself; a compressed body is unrecognisable to the peer.
-    this.runtime = new ClientRuntime(options, { transport: "socketio", component: "socket-client", compressionCapable: false })
+    this.runtime = new ClientRuntime(options, { transport: "socketio", component: "socket-client", compressionCapable: false, objectTransport: true })
     this.discoveryEnabled = options?.discovery?.enabled === true
     this.discoveryTtlMs = options?.discovery?.ttlMs || 30000
     if (this.discoveryEnabled) this.discoveryRegistry.startBackgroundPrune(this.discoveryTtlMs)
