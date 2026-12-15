@@ -63,7 +63,13 @@ GitHub prerelease checkbox alone cannot redirect a previous tag push.
 Build metadata is unsupported. To promote a prerelease, publish a new
 stable version.
 
-Runs for the same version are serialized. A second event checks the npm
+Runs for the same version are serialized. npm may accept an upload several
+minutes before its public registry serves the version. After the upload, a
+read-only job holds the queue for up to 15 minutes while it checks the
+published SHA-512 integrity against the exact archive. If confirmation times
+out, check npm before retrying. The confirmation job never uploads a package.
+
+A second event checks the npm
 SHA-512 integrity value. Identical bytes skip publication. Different bytes
 for an existing version fail the run. Investigate the mismatch and release
 a new version if needed. After a transient failure, rerun the full workflow

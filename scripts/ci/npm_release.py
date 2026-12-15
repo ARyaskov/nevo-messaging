@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tarfile
+import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -64,22 +65,40 @@ def should_publish(version, data):
     integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
     if existing["dist"]["integrity"] != integrity:
         raise ValueError("npm already contains different bytes for this version. Bump the version.")
-    print(f"{PACKAGE}@{version} already matches the archive. Skipping publication.")
     return False
+
+
+def wait_for_publication(version, data, timeout=900):
+    # npm accepts the upload before the public version endpoint becomes readable.
+    deadline = time.monotonic() + timeout
+    while should_publish(version, data):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{PACKAGE}@{version} is still unavailable. Check npm before retrying.")
+        print(f"Waiting for npm to expose {PACKAGE}@{version}...", flush=True)
+        time.sleep(min(20, remaining))
+    print(f"Confirmed the published SHA-512 integrity for {PACKAGE}@{version}.")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--tag")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tag")
+    mode.add_argument("--wait-for-publication", action="store_true")
     args = parser.parse_args()
     version = check_archive(args.archive)
     print(f"Verified {PACKAGE}@{version}")
+    if args.wait_for_publication:
+        wait_for_publication(version, args.archive.read_bytes())
+        return
     if args.tag is None:
         return
     channel = channel_for(version, args.tag, os.environ.get("PRERELEASE") == "true")
     data = args.archive.read_bytes()
     publish = should_publish(version, data)
+    if not publish:
+        print(f"{PACKAGE}@{version} already matches the archive. Skipping publication.")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"publish={str(publish).lower()}", file=output)
         print(f"channel={channel}", file=output)

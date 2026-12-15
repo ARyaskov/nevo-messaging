@@ -75,3 +75,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(release.should_publish("1.2.3", b"archive"))
         with self.assertRaises(ValueError):
             release.should_publish("1.2.3", b"changed")
+
+    @patch("npm_release.urlopen")
+    def test_publication_waits_for_the_exact_archive_after_registry_lag(self, fetch):
+        digest = base64.b64encode(hashlib.sha512(b"archive").digest()).decode()
+        metadata = json.dumps({"dist": {"integrity": "sha512-" + digest}})
+        fetch.side_effect = [
+            HTTPError("registry", 404, "Processing", {}, None),
+            io.StringIO(metadata),
+            io.StringIO(metadata),
+        ]
+        with patch("time.sleep") as sleep:
+            release.wait_for_publication("1.2.3", b"archive")
+            sleep.assert_called_once()
+        self.assertFalse(release.should_publish("1.2.3", b"archive"))
+
+    @patch("npm_release.urlopen")
+    def test_publication_wait_is_bounded_and_never_accepts_a_mismatch(self, fetch):
+        fetch.side_effect = HTTPError("registry", 404, "Processing", {}, None)
+        with self.assertRaises(TimeoutError):
+            release.wait_for_publication("1.2.3", b"archive", timeout=0)
+        fetch.side_effect = [io.StringIO('{"dist":{"integrity":"sha512-other"}}')]
+        with self.assertRaisesRegex(ValueError, "different bytes"):
+            release.wait_for_publication("1.2.3", b"archive")
