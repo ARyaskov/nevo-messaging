@@ -7,11 +7,14 @@ import { promisify } from "node:util"
 import { RedisIdempotencyStore, type IdempotencyRedisLike } from "../src/common/idempotency-store"
 
 const socket = process.env["NEVO_TEST_REDIS_SOCKET"]
+const container = process.env["NEVO_TEST_REDIS_CONTAINER"]
 const run = promisify(execFile)
 
-test("Redis expiry fences stale idempotency publishers and releases", { skip: !socket, timeout: 5_000 }, async () => {
+test("Redis expiry fences stale idempotency publishers and releases", { skip: !socket && !container, timeout: 15_000 }, async () => {
   const command = async <T>(...args: string[]): Promise<T> => {
-    const { stdout } = await run("redis-cli", ["--json", "-s", socket!, ...args])
+    const { stdout } = container
+      ? await run("docker", ["exec", container, "redis-cli", "--json", ...args])
+      : await run("redis-cli", ["--json", "-s", socket!, ...args])
     return JSON.parse(stdout) as T
   }
 

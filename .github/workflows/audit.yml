@@ -1,0 +1,40 @@
+name: npm advisory audit
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    # The full CI schedule already includes Monday.
+    - cron: "17 4 * * 0,2-6"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: npm advisories (${{ matrix.scope }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [all, production]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # Query the npm advisory database against the committed pnpm lockfile.
+      - name: Check all dependencies
+        if: matrix.scope == 'all'
+        run: pnpm audit --audit-level=moderate
+      - name: Check production dependencies
+        if: matrix.scope == 'production'
+        run: pnpm audit --prod --audit-level=low

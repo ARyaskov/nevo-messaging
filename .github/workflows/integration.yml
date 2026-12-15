@@ -1,5 +1,7 @@
 name: Broker and storage integration
 on:
+  workflow_call:
+  merge_group:
   pull_request:
   push:
     branches: [main, dev]
@@ -8,11 +10,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   delivery:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
+      redis:
+        image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-timeout 3s --health-retries 20
       postgres:
         image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
         env:
@@ -69,7 +80,9 @@ jobs:
           curl --fail --retry 10 --retry-connrefused http://127.0.0.1:12379/health
       - run: pnpm install --frozen-lockfile
       - name: Verify delivery, cancellation and fencing against live services
+        env:
+          NEVO_TEST_REDIS_CONTAINER: ${{ job.services.redis.id }}
         run: |
-          node --import tsx --test test/{inbox-pg-exactly-once,inbox-dedupe-pending,lease-ownership,outbox-pg-partitions,idempotency-etcd-live,request-deadline,kafka-delivery.integration,jetstream-shutdown.integration}.test.ts
+          node --import tsx --test test/{inbox-pg-exactly-once,inbox-dedupe-pending,lease-ownership,outbox-pg-partitions,idempotency-etcd-live,idempotency-redis-live,request-deadline,kafka-delivery.integration,jetstream-shutdown.integration}.test.ts
       - name: Check benchmark workloads
         run: pnpm benchmark --smoke

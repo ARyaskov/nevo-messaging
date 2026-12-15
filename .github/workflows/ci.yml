@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  workflow_call:
+  merge_group:
   push:
     branches: [main, dev]
   pull_request:
@@ -41,7 +43,7 @@ jobs:
           run_install: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: "pnpm"
@@ -58,10 +60,9 @@ jobs:
 
       - name: Lint
         run: pnpm lint
-        continue-on-error: false
 
       # Also builds the DevTools UI bundle — `build` runs `build:devtools-ui`.
-      - name: Type-check
+      - name: Build and type-check
         run: pnpm build
 
       # esbuild strips types without checking them, so the browser bundle needs
@@ -80,6 +81,13 @@ jobs:
         run: |
           node scripts/smoke/consumer.cjs
           node scripts/smoke/consumer.mjs
+
+      - name: Test release policy and check the npm archive
+        if: matrix.node == '26' && matrix.nest == '12'
+        run: |
+          python3 -B -m unittest discover -s scripts/ci
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")
+          python3 -B scripts/ci/npm_release.py "$RUNNER_TEMP/$archive"
 
   secret-scan:
     name: Secret scan (gitleaks)
@@ -116,39 +124,13 @@ jobs:
           retention-days: 7
 
   dependency-audit:
-    name: Dependency audit (pnpm audit)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          run_install: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-
-      # Accepted exceptions live in pnpm-workspace.yaml `auditConfig.ignoreGhsas`, each with a reason.
-      - name: Audit full dependency tree
-        run: pnpm audit --audit-level=moderate
-
-      - name: Audit production dependencies
-        run: pnpm audit --prod --audit-level=low
+    uses: ./.github/workflows/audit.yml
 
   dependency-review:
     name: Dependency review
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,7 +140,7 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
-          comment-summary-in-pr: on-failure
+          comment-summary-in-pr: never
 
   codeql:
     name: CodeQL (SAST)
@@ -173,12 +155,12 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: javascript-typescript
           queries: security-extended
 
       - name: Analyze
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:javascript-typescript
