@@ -1,6 +1,5 @@
 import type { OutboxStore, OutboxRecord, OutboxMarkResult } from "./outbox"
-import type { InboxStore } from "./inbox"
-import type { IdempotencyClaim } from "./idempotency-store"
+import type { InboxClaim, InboxStore, InboxStoreMarkSeenOptions } from "./inbox"
 import type { SagaStore, SagaSnapshot } from "./saga"
 import type { EventStore, DomainEvent, EventStoreReadRange } from "./event-store"
 import type { DlqStore, DlqEntry, DlqQuery, DlqStats } from "./dlq"
@@ -10,6 +9,8 @@ import { uuidv7 } from "./uuid"
 import { getDefaultLogger, type NevoLogger } from "./logger"
 import { stringifyWithBigInt, deserializeBigInt } from "./bigint.utils"
 import { assertSqlIdentifier } from "./sql-ident"
+import { MessagingError } from "./errors"
+import { ErrorCode } from "./error-code"
 
 /** Postgres backends for outbox, inbox, saga, event store, DLQ, and scheduled tasks. */
 
@@ -233,10 +234,12 @@ export class PgInboxStore implements InboxStore {
         uuid    TEXT PRIMARY KEY,
         result  JSONB,
         status  TEXT NOT NULL DEFAULT 'done',
-        seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        claim_token TEXT
       );
     `)
     await this.client.query(`ALTER TABLE ${this.table} ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'done';`)
+    await this.client.query(`ALTER TABLE ${this.table} ADD COLUMN IF NOT EXISTS claim_token TEXT;`)
     await this.client.query(`
       CREATE INDEX IF NOT EXISTS nevo_inbox_seen_at_idx ON ${this.table} (seen_at);
     `)
@@ -251,16 +254,17 @@ export class PgInboxStore implements InboxStore {
   }
 
   /** Single-winner reservation; a stale `pending` claim (crashed peer) is stolen after `claimTtlMs`. */
-  async claim(uuid: string, opts?: { ttlMs?: number }): Promise<IdempotencyClaim<unknown>> {
+  async claim(uuid: string, opts?: { ttlMs?: number }): Promise<InboxClaim> {
     const ttl = opts?.ttlMs ?? this.claimTtlMs
+    const token = uuidv7()
     const res = await this.client.query<{ uuid: string }>(
-      `INSERT INTO ${this.table} AS t (uuid, result, status) VALUES ($1, NULL, 'pending')
-       ON CONFLICT (uuid) DO UPDATE SET seen_at = NOW()
+      `INSERT INTO ${this.table} AS t (uuid, result, status, claim_token) VALUES ($1, NULL, 'pending', $3)
+       ON CONFLICT (uuid) DO UPDATE SET seen_at = NOW(), claim_token = EXCLUDED.claim_token
          WHERE t.status = 'pending' AND t.seen_at < NOW() - ($2 || ' milliseconds')::interval
        RETURNING uuid`,
-      [uuid, String(ttl)]
+      [uuid, String(ttl), token]
     )
-    if (res.rows.length > 0) return { acquired: true }
+    if (res.rows.length > 0) return { acquired: true, token }
     const existing = await this.client.query<{ result: unknown; status: string }>(`SELECT result, status FROM ${this.table} WHERE uuid = $1`, [uuid])
     const row = existing.rows[0]
     if (row?.status === "done" && row.result !== null && row.result !== undefined) {
@@ -273,16 +277,29 @@ export class PgInboxStore implements InboxStore {
     return this.hasSeen(uuid)
   }
 
-  async markSeen(uuid: string, result?: unknown, opts?: { tx?: unknown }): Promise<void> {
+  async markSeen(uuid: string, result?: unknown, opts?: InboxStoreMarkSeenOptions): Promise<void> {
     // `tx` is the caller's transaction connection (see Inbox.dedupe commit wrapper):
     // writing through it puts the dedup record in the business transaction, which
     // is what makes the projection exactly-once. Falls back to the store client.
     const client = (opts?.tx as PgClient | undefined) ?? this.client
+    const payload = result === undefined ? null : stringifyWithBigInt(result)
+    if (opts?.claimToken !== undefined) {
+      const updated = await client.query(
+        `UPDATE ${this.table} SET result = $2::jsonb, status = 'done', seen_at = NOW(), claim_token = NULL
+          WHERE uuid = $1 AND status = 'pending' AND claim_token = $3
+          RETURNING uuid`,
+        [uuid, payload, opts.claimToken]
+      )
+      if (updated.rows.length === 0) {
+        throw new MessagingError(ErrorCode.SERVICE_UNAVAILABLE, { message: "Inbox claim lost before completion", retryable: true })
+      }
+      return
+    }
     await client.query(
       `INSERT INTO ${this.table} AS t (uuid, result, status) VALUES ($1, $2::jsonb, 'done')
        ON CONFLICT (uuid) DO UPDATE SET result = EXCLUDED.result, status = 'done', seen_at = NOW()
-         WHERE t.status = 'pending'`,
-      [uuid, result === undefined ? null : stringifyWithBigInt(result)]
+         WHERE t.status = 'pending' AND t.claim_token IS NULL`,
+      [uuid, payload]
     )
   }
 
@@ -468,6 +485,9 @@ export interface PgEventStoreSubscribeOptions {
   onPoison?: (event: DomainEvent, err: unknown) => Promise<void> | void
 }
 
+type EventInput = Parameters<EventStore["append"]>[0]
+const appendWorkflowEvent = Symbol("appendWorkflowEvent")
+
 /** Postgres event store. */
 export class PgEventStore implements EventStore {
   private readonly client: PgClient
@@ -507,15 +527,39 @@ export class PgEventStore implements EventStore {
   }
 
   /** Requires Postgres 13+ (`xid8`); commit-order visibility is explained in docs/cqrs.md. */
-  async append(input: Omit<DomainEvent, "id" | "sequence" | "ts">): Promise<DomainEvent> {
+  async append(input: EventInput): Promise<DomainEvent> {
+    return (await this.appendEvent(input))!
+  }
+
+  async [appendWorkflowEvent](input: EventInput, lease: { table: string; workflowId: string; owner: string }): Promise<boolean> {
+    return (await this.appendEvent(input, lease)) !== undefined
+  }
+
+  private async appendEvent(input: EventInput, lease?: { table: string; workflowId: string; owner: string }): Promise<DomainEvent | undefined> {
     const id = uuidv7()
+    const values = [
+      id,
+      input.type,
+      input.aggregateId ?? null,
+      stringifyWithBigInt(input.payload),
+      input.meta ? stringifyWithBigInt(input.meta) : null
+    ]
+    const prefix = lease
+      ? `WITH lease AS MATERIALIZED (
+           SELECT expires_at FROM ${lease.table} WHERE workflow_id = $6 AND owner = $7 FOR UPDATE
+         )`
+      : ""
+    const source = lease
+      ? "SELECT $1, $2, $3, $4::jsonb, $5::jsonb FROM lease WHERE expires_at > clock_timestamp()"
+      : "VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)"
+    if (lease) values.push(lease.workflowId, lease.owner)
     const res = await this.client.query<{ sequence: string | number; ts: Date }>(
-      `INSERT INTO ${this.table} (id, type, aggregate_id, payload, meta)
-       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)
-       RETURNING sequence, ts`,
-      [id, input.type, input.aggregateId ?? null, stringifyWithBigInt(input.payload), input.meta ? stringifyWithBigInt(input.meta) : null]
+      `${prefix} INSERT INTO ${this.table} (id, type, aggregate_id, payload, meta)
+       ${source} RETURNING sequence, ts`,
+      values
     )
-    const row = res.rows[0]!
+    const row = res.rows[0]
+    if (!row) return undefined
     return {
       id,
       type: input.type,
@@ -1053,14 +1097,18 @@ export class PgWorkflowLock implements WorkflowLock {
   private readonly client: PgClient
   private readonly table: string
 
+  private readonly fences: string
+
   constructor(opts: PgWorkflowLockOptions) {
     if (!opts.client) throw new Error("PgWorkflowLock: `client` is required")
     this.client = opts.client
     this.table = qident(opts.schema, opts.table ?? "nevo_workflow_locks")
+    this.fences = qident(opts.schema, "nevo_workflow_fences")
   }
 
   async migrate(): Promise<void> {
     await this.client.query(`
+      CREATE SEQUENCE IF NOT EXISTS ${this.fences};
       CREATE TABLE IF NOT EXISTS ${this.table} (
         workflow_id TEXT PRIMARY KEY,
         owner       TEXT NOT NULL,
@@ -1070,26 +1118,45 @@ export class PgWorkflowLock implements WorkflowLock {
   }
 
   async acquire(workflowId: string, owner: string, leaseMs: number): Promise<boolean> {
-    const res = await this.client.query<{ workflow_id: string }>(
+    return (await this.acquireFenced(workflowId, owner, leaseMs)) !== null
+  }
+
+  async acquireFenced(workflowId: string, owner: string, leaseMs: number): Promise<bigint | null> {
+    const res = await this.client.query<{ token: string }>(
       `INSERT INTO ${this.table} AS l (workflow_id, owner, expires_at)
        VALUES ($1, $2, NOW() + ($3 || ' milliseconds')::interval)
        ON CONFLICT (workflow_id) DO UPDATE
          SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
-         WHERE l.owner = EXCLUDED.owner OR l.expires_at < NOW()
+         WHERE l.owner = EXCLUDED.owner OR l.expires_at <= clock_timestamp()
+       RETURNING nextval('${this.fences}') AS token`,
+      [workflowId, owner, String(Math.max(1, leaseMs))]
+    )
+    return res.rows[0] ? BigInt(res.rows[0].token) : null
+  }
+
+  async renew(workflowId: string, owner: string, leaseMs: number): Promise<boolean> {
+    const res = await this.client.query<{ workflow_id: string }>(
+      `UPDATE ${this.table} SET expires_at = NOW() + ($3 || ' milliseconds')::interval
+        WHERE workflow_id = $1 AND owner = $2 AND expires_at > clock_timestamp()
        RETURNING workflow_id`,
       [workflowId, owner, String(Math.max(1, leaseMs))]
     )
     return res.rows.length > 0
   }
 
-  async renew(workflowId: string, owner: string, leaseMs: number): Promise<boolean> {
-    const res = await this.client.query<{ workflow_id: string }>(
-      `UPDATE ${this.table} SET expires_at = NOW() + ($3 || ' milliseconds')::interval
-        WHERE workflow_id = $1 AND owner = $2
-       RETURNING workflow_id`,
-      [workflowId, owner, String(Math.max(1, leaseMs))]
+  async owns(workflowId: string, owner: string): Promise<boolean> {
+    const res = await this.client.query<{ owned: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM ${this.table} WHERE workflow_id = $1 AND owner = $2 AND expires_at > clock_timestamp()
+       ) AS owned`,
+      [workflowId, owner]
     )
-    return res.rows.length > 0
+    return res.rows[0]?.owned === true
+  }
+
+  async appendIfOwned(store: EventStore, workflowId: string, owner: string, event: EventInput): Promise<boolean | undefined> {
+    if (!(store instanceof PgEventStore)) return undefined
+    return store[appendWorkflowEvent](event, { table: this.table, workflowId, owner })
   }
 
   async release(workflowId: string, owner: string): Promise<void> {

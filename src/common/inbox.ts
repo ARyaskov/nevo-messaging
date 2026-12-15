@@ -7,6 +7,12 @@ import type { IdempotencyClaim } from "./idempotency-store"
 export interface InboxStoreMarkSeenOptions {
   /** Store-native transaction/connection handle (e.g. a pg client inside BEGIN). */
   tx?: unknown
+  /** Ownership token returned by a store that fences claim completion. */
+  claimToken?: string
+}
+
+export interface InboxClaim extends IdempotencyClaim<unknown> {
+  token?: string
 }
 
 export interface InboxStore {
@@ -15,7 +21,7 @@ export interface InboxStore {
   markSeen(uuid: string, result?: unknown, opts?: InboxStoreMarkSeenOptions): Promise<void>
   getResult(uuid: string): Promise<unknown | undefined>
   /** Atomically reserve `uuid` for processing; single winner gets `{ acquired: true }`. Optional. */
-  claim?(uuid: string, opts?: { ttlMs?: number }): Promise<IdempotencyClaim<unknown>>
+  claim?(uuid: string, opts?: { ttlMs?: number }): Promise<InboxClaim>
   /** Whether `uuid` holds a finished result (real value or void/null completion). Optional. */
   isDone?(uuid: string): Promise<boolean>
 }
@@ -39,7 +45,7 @@ export class InMemoryInboxStore implements InboxStore {
 export interface InboxOptions {
   enabled?: boolean
   store?: InboxStore
-  /** Deadline for awaiting a peer's in-flight result before executing anyway. Default 5s. */
+  /** Deadline for each wait for a peer's in-flight result. Default 5s. */
   awaitTimeoutMs?: number
 }
 
@@ -81,9 +87,10 @@ export class Inbox {
     }
 
     try {
+      let claimToken: string | undefined
       // Cross-process claim when the store supports it, else legacy check-then-act.
       if (typeof this.store.claim === "function") {
-        const claim = await this.store.claim(uuid)
+        let claim = await this.store.claim(uuid)
         if (!claim.acquired) {
           let existing = claim.existing
           if (existing === undefined) existing = await this.awaitResult(uuid)
@@ -99,9 +106,9 @@ export class Inbox {
           // Claim held by a peer with no result yet: do NOT race it — re-claim
           // once, and execute only when the fresh claim is actually acquired
           // (e.g. the peer crashed and its claim TTL expired). Otherwise skip.
-          const reClaim = await this.store.claim(uuid)
-          if (!reClaim.acquired) {
-            let retry = reClaim.existing
+          claim = await this.store.claim(uuid)
+          if (!claim.acquired) {
+            let retry = claim.existing
             if (retry === undefined) retry = await this.awaitResult(uuid)
             if (retry !== undefined) {
               this.settleLease(uuid, retry)
@@ -121,6 +128,7 @@ export class Inbox {
             })
           }
         }
+        claimToken = claim.token
       } else if (await this.store.hasSeen(uuid)) {
         const existing = await this.store.getResult(uuid)
         this.settleLease(uuid, existing)
@@ -130,10 +138,10 @@ export class Inbox {
       const result = await handler()
       if (opts?.tx) {
         await opts.tx(async (tx) => {
-          await this.store.markSeen(uuid, result, { tx })
+          await this.store.markSeen(uuid, result, { tx, claimToken })
         })
       } else {
-        await this.store.markSeen(uuid, result)
+        await this.store.markSeen(uuid, result, claimToken === undefined ? undefined : { claimToken })
       }
       this.settleLease(uuid, result)
       return result

@@ -92,7 +92,8 @@ The function you register receives a `WorkflowContext<C>`, where `C` is the inpu
 |---|---|
 | `ctx.workflowId` | The unique id of this run (UUIDv7). |
 | `ctx.input` | The `input` passed to `engine.start`. |
-| `ctx.step(name, fn)` | Run `fn` **exactly once**, record its result, and return the recorded result on every replay. The `name` must be stable and unique within the workflow. |
+| `ctx.step(name, fn)` | Run `fn` when the step has no recorded result. Replays use the recorded result. The `name` must be stable and unique within the workflow. |
+| `ctx.signal` | Aborts when the engine detects a lost execution lease. Pass it to operations that support cooperative cancellation. |
 | `ctx.sleep(ms)` | Suspend the workflow for `ms` milliseconds. Requires a `Scheduler`. |
 | `ctx.waitForSignal(name, { timeoutMs? })` | Suspend until a signal of `name` arrives; returns its payload. Signals are FIFO-queued per name. With `timeoutMs`, throws `WorkflowSignalTimeout` if no signal arrives in time (requires a `Scheduler`). |
 | `ctx.now()` | The engine-provided clock. **Use this instead of `Date.now()`** (see the determinism contract). |
@@ -122,7 +123,13 @@ On every `execute()` the engine:
    - `ctx.now()` — returns the value recorded for this ordinal if present; otherwise reads `Date.now()` once, records it as `workflow.now.recorded`, and returns it so every later replay observes the same logical time.
 3. **On normal return**, appends `workflow.completed` with the result.
 4. **On a suspension throw**, appends `workflow.suspended` and returns `{ status: "suspended" }`.
-5. **On any other throw**, appends `workflow.failed` with the error message.
+5. **On an execution error**, appends `workflow.failed` with the error message. A run that loses its lease returns `suspended` without committing a terminal event.
+
+### Multi-replica execution
+
+Pair `PgWorkflowLock` with `PgEventStore` in the same PostgreSQL database. The engine assigns a unique owner to each execution. Workflow history writes take the lock row and check its owner and expiry in the same SQL statement that appends the event. Failed renewal signals the active workflow and stops subsequent steps. Custom lock and event store pairs can implement `appendIfOwned` to provide the same atomic protection.
+
+A step can perform an external effect before its completion is committed. Use an idempotency key derived from the workflow ID and step name for such effects so a replacement worker can replay safely after a crash or lost lease.
 
 The suspension throw is a private sentinel; `isWorkflowSuspended(err)` (and the exported `WORKFLOW_SUSPEND` symbol) distinguish it from genuine errors. **Never catch-all around `ctx.sleep`/`ctx.waitForSignal`** — swallowing the suspension sentinel breaks the engine. If you must wrap them in a `try`, rethrow when `isWorkflowSuspended(err)` is true.
 
@@ -212,3 +219,12 @@ See the [storage matrix](./storage-matrix.md) for the full backend comparison.
 - [cqrs.md](./cqrs.md) — the event store the engine persists to
 - [saga.md](./saga.md) — a lighter-weight orchestrator for compensating transactions
 - [storage-matrix.md](./storage-matrix.md) — picking a durable backend
+
+## Fencing external writes
+
+Run `PgWorkflowLock.migrate()` before deploying workers. The database role needs
+usage on the new `nevo_workflow_fences` sequence. Each successful acquisition
+returns a higher `ctx.fencingToken` (a bigint) even after release. To fence an
+external write, have the destination atomically reject tokens below its highest
+accepted value for that workflow. Serialize tokens as decimal strings for JSON.
+Locks without `acquireFenced` leave the token undefined.

@@ -42,6 +42,9 @@ export interface WorkflowState {
 export interface WorkflowContext<C = unknown> {
   readonly workflowId: string
   readonly input: C
+  readonly fencingToken?: bigint
+  /** Aborted when the engine detects that this execution lost its lease. */
+  readonly signal: AbortSignal
   step<T>(name: string, fn: () => Promise<T> | T): Promise<T>
   sleep(ms: number): Promise<void>
   waitForSignal<T = unknown>(name: string, opts?: { timeoutMs?: number }): Promise<T>
@@ -71,9 +74,28 @@ interface WorkflowReplayState {
 
 /** Cross-process mutual exclusion for one workflow run. */
 export interface WorkflowLock {
+  acquireFenced?(workflowId: string, owner: string, leaseMs: number): Promise<bigint | null>
   acquire(workflowId: string, owner: string, leaseMs: number): Promise<boolean>
   release(workflowId: string, owner: string): Promise<void>
   renew?(workflowId: string, owner: string, leaseMs: number): Promise<boolean>
+  owns?(workflowId: string, owner: string): boolean | Promise<boolean>
+  /** Atomically append if the lease is owned. Return undefined for an unsupported event store. */
+  appendIfOwned?(store: EventStore, workflowId: string, owner: string, event: WorkflowEventInput): Promise<boolean | undefined>
+}
+
+type WorkflowEventInput = Parameters<EventStore["append"]>[0]
+
+class WorkflowLeaseLost extends Error {
+  constructor() {
+    super("Workflow lease lost during execution")
+  }
+}
+
+interface WorkflowExecution {
+  fencingToken?: bigint
+  signal: AbortSignal
+  assertOwned(): Promise<void>
+  append(event: WorkflowEventInput): Promise<void>
 }
 
 export interface WorkflowEngineOptions {
@@ -106,7 +128,6 @@ export class WorkflowEngine {
   private readonly executionQueues = new Map<string, Promise<void>>()
   private readonly lock?: WorkflowLock
   private readonly lockLeaseMs: number
-  private readonly ownerId = `workflow-${uuidv7().slice(0, 12)}`
 
   constructor(opts: WorkflowEngineOptions = {}) {
     this.store = opts.store ?? new InMemoryEventStore()
@@ -247,40 +268,83 @@ export class WorkflowEngine {
 
   /** A run that cannot take the lease reports `suspended` without replaying. */
   private async executeUnderLock(workflowId: string): Promise<WorkflowRunResult> {
-    if (!this.lock) return this.executeExclusive(workflowId)
+    const lock = this.lock
+    const abort = new AbortController()
+    const owner = uuidv7()
+    const loseLease = () => abort.abort(new WorkflowLeaseLost())
+    const assertOwned = async () => {
+      abort.signal.throwIfAborted()
+      if (lock?.owns && !(await lock.owns(workflowId, owner))) loseLease()
+      abort.signal.throwIfAborted()
+    }
+    const execution: WorkflowExecution = {
+      signal: abort.signal,
+      assertOwned,
+      append: async (event) => {
+        abort.signal.throwIfAborted()
+        const appended = await lock?.appendIfOwned?.(this.store, workflowId, owner, event)
+        if (appended === false) {
+          loseLease()
+          abort.signal.throwIfAborted()
+        }
+        if (appended !== true) {
+          await assertOwned()
+          await this.store.append(event)
+        }
+      }
+    }
+    if (!lock) return this.executeExclusive(workflowId, execution)
 
-    const acquired = await this.lock.acquire(workflowId, this.ownerId, this.lockLeaseMs)
+    const token = await lock.acquireFenced?.(workflowId, owner, this.lockLeaseMs)
+    const acquired = token === undefined ? await lock.acquire(workflowId, owner, this.lockLeaseMs) : token !== null
+    execution.fencingToken = token ?? undefined
     if (!acquired) {
       this.logger.debug({ event: "workflow.lock_busy", workflowId }, "Another replica holds this workflow; skipping the run")
       return { status: "suspended" }
     }
 
-    const renew = this.lock.renew
-    const heartbeat = renew
-      ? setInterval(
-          () => {
-            void renew.call(this.lock, workflowId, this.ownerId, this.lockLeaseMs).catch((err: unknown) => {
+    const renew = lock.renew
+    let heartbeat: ReturnType<typeof setTimeout> | undefined
+    let running = true
+    const scheduleHeartbeat = () => {
+      if (!renew || !running || abort.signal.aborted) return
+      heartbeat = setTimeout(
+        async () => {
+          try {
+            const renewed = await renew.call(lock, workflowId, owner, this.lockLeaseMs)
+            if (running && !renewed) loseLease()
+          } catch (err) {
+            if (running) {
               this.logger.warn({ event: "workflow.lock_renew_failed", workflowId, err: (err as Error)?.message })
-            })
-          },
-          Math.max(1_000, Math.floor(this.lockLeaseMs / 3))
-        )
-      : undefined
-    if (heartbeat && typeof heartbeat.unref === "function") heartbeat.unref()
+              loseLease()
+            }
+          }
+          scheduleHeartbeat()
+        },
+        Math.floor(this.lockLeaseMs / 3)
+      )
+      heartbeat.unref?.()
+    }
+    scheduleHeartbeat()
 
     try {
-      return await this.executeExclusive(workflowId)
+      return await this.executeExclusive(workflowId, execution)
+    } catch (err) {
+      if (!(err instanceof WorkflowLeaseLost) && !abort.signal.aborted) throw err
+      this.logger.warn({ event: "workflow.lock_lost", workflowId }, "Workflow execution suspended after losing its lease")
+      return { status: "suspended" }
     } finally {
-      if (heartbeat) clearInterval(heartbeat)
+      running = false
+      if (heartbeat) clearTimeout(heartbeat)
       try {
-        await this.lock.release(workflowId, this.ownerId)
+        await lock.release(workflowId, owner)
       } catch (err) {
         this.logger.warn({ event: "workflow.lock_release_failed", workflowId, err: (err as Error)?.message })
       }
     }
   }
 
-  private async executeExclusive(workflowId: string): Promise<WorkflowRunResult> {
+  private async executeExclusive(workflowId: string, execution: WorkflowExecution): Promise<WorkflowRunResult> {
     const events = await this.store.read({ aggregateId: workflowId })
     const replay = this.buildReplayState(events)
     if (!replay) {
@@ -299,7 +363,7 @@ export class WorkflowEngine {
     const fn = this.workflows.get(startPayload.name)
     if (!fn) {
       const error = `WorkflowEngine: workflow "${startPayload.name}" is not registered`
-      await this.store.append({ type: "workflow.failed", aggregateId: workflowId, payload: { error } })
+      await execution.append({ type: "workflow.failed", aggregateId: workflowId, payload: { error } })
       return { status: "failed", error }
     }
 
@@ -316,14 +380,17 @@ export class WorkflowEngine {
     const ctx: WorkflowContext = {
       workflowId,
       input: startPayload.input,
+      signal: execution.signal,
+      fencingToken: execution.fencingToken,
       now: (): number => {
+        execution.signal.throwIfAborted()
         nowOrdinal++
         const key = nowOrdinal
         const recorded = replay.nows.get(key)
         if (recorded !== undefined) return recorded
         const value = Date.now()
         replay.nows.set(key, value)
-        const append = this.store
+        const append = execution
           .append({
             type: "workflow.now.recorded",
             aggregateId: workflowId,
@@ -335,12 +402,14 @@ export class WorkflowEngine {
         return value
       },
       step: async <T>(name: string, body: () => Promise<T> | T): Promise<T> => {
+        execution.signal.throwIfAborted()
         if (replay.steps.has(name)) {
           return replay.steps.get(name) as T
         }
+        await execution.assertOwned()
         const result = await body()
         await drainNowAppends()
-        await this.store.append({
+        await execution.append({
           type: "workflow.step.completed",
           aggregateId: workflowId,
           payload: { name, result }
@@ -349,6 +418,7 @@ export class WorkflowEngine {
         return result
       },
       sleep: async (ms: number): Promise<void> => {
+        execution.signal.throwIfAborted()
         sleepOrdinal++
         const key = `sleep#${sleepOrdinal}`
         if (replay.sleepDone.has(key)) return
@@ -357,11 +427,12 @@ export class WorkflowEngine {
         }
         if (!replay.sleepStarted.has(key)) {
           await drainNowAppends()
+          await execution.assertOwned()
           const wake: WakeupPayload = { workflowId, kind: "sleep", ordinal: sleepOrdinal }
           await this.scheduler.enqueueIn(WAKEUP_TASK_NAME, wake, ms, {
             id: `workflow:${workflowId}:sleep:${sleepOrdinal}`
           })
-          await this.store.append({
+          await execution.append({
             type: "workflow.sleep.started",
             aggregateId: workflowId,
             payload: { ordinal: sleepOrdinal, ms, wakeAt: Date.now() + ms }
@@ -371,6 +442,7 @@ export class WorkflowEngine {
         throw new WorkflowSuspended(`sleep#${sleepOrdinal}`)
       },
       waitForSignal: async <T>(name: string, opts?: { timeoutMs?: number }): Promise<T> => {
+        execution.signal.throwIfAborted()
         waitOrdinal++
         const ordinal = waitOrdinal
         const prior = replay.consumedByOrdinal.get(ordinal)
@@ -392,7 +464,7 @@ export class WorkflowEngine {
         if (index >= 0) {
           claimed.add(`${name}#${index}`)
           await drainNowAppends()
-          await this.store.append({
+          await execution.append({
             type: "workflow.signal.consumed",
             aggregateId: workflowId,
             payload: { name, index, ordinal }
@@ -401,11 +473,12 @@ export class WorkflowEngine {
         }
         if (opts?.timeoutMs && this.scheduler && !replay.signalTimeoutScheduled.has(ordinal)) {
           await drainNowAppends()
+          await execution.assertOwned()
           const wake: WakeupPayload = { workflowId, kind: "signal-timeout", ordinal, name }
           await this.scheduler.enqueueIn(WAKEUP_TASK_NAME, wake, opts.timeoutMs, {
             id: `workflow:${workflowId}:signal-timeout:${ordinal}`
           })
-          await this.store.append({
+          await execution.append({
             type: "workflow.signal.timeout.scheduled",
             aggregateId: workflowId,
             payload: { ordinal, name }
@@ -417,9 +490,10 @@ export class WorkflowEngine {
     }
 
     try {
+      await execution.assertOwned()
       const result = await fn(ctx)
       await drainNowAppends()
-      await this.store.append({
+      await execution.append({
         type: "workflow.completed",
         aggregateId: workflowId,
         payload: { result }
@@ -432,7 +506,7 @@ export class WorkflowEngine {
         } catch (appendErr) {
           this.logger.warn({ event: "workflow.now.append_failed", workflowId, err: (appendErr as Error)?.message })
         }
-        await this.store.append({
+        await execution.append({
           type: "workflow.suspended",
           aggregateId: workflowId,
           payload: { reason: (err as WorkflowSuspended).reason }
@@ -443,7 +517,7 @@ export class WorkflowEngine {
         await drainNowAppends()
       } catch {}
       const error = (err as Error)?.message ?? String(err)
-      await this.store.append({
+      await execution.append({
         type: "workflow.failed",
         aggregateId: workflowId,
         payload: { error }
@@ -543,9 +617,20 @@ export class InMemoryWorkflowLock implements WorkflowLock {
   }
 
   async renew(workflowId: string, owner: string, leaseMs: number): Promise<boolean> {
+    if (!this.owns(workflowId, owner)) return false
+    this.held.get(workflowId)!.expiresAt = Date.now() + leaseMs
+    return true
+  }
+
+  owns(workflowId: string, owner: string): boolean {
     const current = this.held.get(workflowId)
-    if (!current || current.owner !== owner) return false
-    current.expiresAt = Date.now() + leaseMs
+    return current?.owner === owner && current.expiresAt > Date.now()
+  }
+
+  async appendIfOwned(store: EventStore, workflowId: string, owner: string, event: WorkflowEventInput): Promise<boolean | undefined> {
+    if (!(store instanceof InMemoryEventStore)) return undefined
+    if (!this.owns(workflowId, owner)) return false
+    await store.append(event)
     return true
   }
 
