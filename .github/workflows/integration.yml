@@ -1,0 +1,75 @@
+name: Broker and storage integration
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:25438:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      kafka:
+        image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        ports:
+          - 127.0.0.1:19092:19092
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: "broker,controller"
+          KAFKA_LISTENERS: "PLAINTEXT://:19092,CONTROLLER://:9093"
+          KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://127.0.0.1:19092"
+          KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+          KAFKA_CONTROLLER_QUORUM_VOTERS: "1@127.0.0.1:9093"
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"
+          KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+          KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "3"
+          KAFKA_LOG_SEGMENT_BYTES: "8388608"
+          KAFKA_LOG_PREALLOCATE: "false"
+          KAFKA_NUM_NETWORK_THREADS: "2"
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:19092"
+          --health-interval 10s --health-timeout 15s --health-retries 8
+    env:
+      NEVO_TEST_PG_URL: postgresql://postgres@127.0.0.1:25438/postgres
+      NEVO_TEST_KAFKA_BROKERS: 127.0.0.1:19092
+      NEVO_TEST_NATS_URL: nats://127.0.0.1:14222
+      NEVO_TEST_ETCD_URL: http://127.0.0.1:12379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Start JetStream and etcd
+        run: |
+          docker run -d --rm -p 127.0.0.1:14222:4222 nats:2.15.3@sha256:6d7d130826bfe0aab94096ad635de3475b963b128e0a5788ba84fe9f76c51961 -js
+          docker run --rm -d -p 127.0.0.1:12379:2379 --tmpfs /tmp/etcd:rw,size=192m,mode=1777 gcr.io/etcd-development/etcd:v3.7.4@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4 /usr/local/bin/etcd --data-dir=/tmp/etcd/data --listen-client-urls=http://0.0.0.0:2379 --advertise-client-urls=http://127.0.0.1:2379
+          curl --fail --retry 10 --retry-connrefused http://127.0.0.1:12379/health
+      - run: pnpm install --frozen-lockfile
+      - name: Verify delivery, cancellation and fencing against live services
+        run: |
+          node --import tsx --test test/{inbox-pg-exactly-once,inbox-dedupe-pending,lease-ownership,outbox-pg-partitions,idempotency-etcd-live,request-deadline,kafka-delivery.integration,jetstream-shutdown.integration}.test.ts
+      - name: Check benchmark workloads
+        run: pnpm benchmark --smoke

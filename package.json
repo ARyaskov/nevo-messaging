@@ -30,6 +30,7 @@
     "typecheck:devtools-ui": "tsc -p tsconfig.devtools-ui.json --noEmit",
     "prepublishOnly": "pnpm run clean && pnpm run format && pnpm run lint && pnpm run test && pnpm run build",
     "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "benchmark": "node --import tsx scripts/benchmark/index.ts",
     "test:watch": "node --import tsx --test --watch \"test/**/*.test.ts\"",
     "lint": "eslint \"src/**/*.ts\" \"src/**/*.tsx\" --max-warnings=0",
     "lint:fix": "eslint \"src/**/*.ts\" \"src/**/*.tsx\" --max-warnings=0 --fix",
