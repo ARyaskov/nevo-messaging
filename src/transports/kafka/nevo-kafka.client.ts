@@ -1,7 +1,7 @@
 import { ClientKafka } from "@nestjs/microservices"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { OnModuleDestroy } from "@nestjs/common"
-import { lastValueFrom, timeout, TimeoutError as RxTimeoutError } from "rxjs"
+import { fromEvent, takeUntil, NEVER, lastValueFrom, timeout, TimeoutError as RxTimeoutError } from "rxjs"
 import { uuidv7 } from "../../common/uuid"
 import type { Consumer, EachMessagePayload, Producer, Kafka as KafkaType } from "kafkajs"
 import {
@@ -253,7 +253,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
       params,
       opts,
       mapError: (err) => (err instanceof RxTimeoutError ? new TimeoutError(serviceName, method, opts?.timeoutMs ?? this.timeoutMs) : err),
-      send: async (request) => {
+      send: async (request, _attempt, signal) => {
         const response: any = await lastValueFrom(
           this.kafkaClient
             .send<any>(topic, {
@@ -261,7 +261,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
               value: this.toKafkaBuffer(request.payload),
               headers: this.toKafkaHeaders(request.encoding)
             })
-            .pipe(timeout(opts?.timeoutMs ?? this.timeoutMs))
+            .pipe(timeout(opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.timeoutMs), takeUntil(signal ? fromEvent(signal, "abort") : NEVER))
         )
         return typeof response === "string" || response instanceof Uint8Array ? await this.decodePayload(response) : response
       }

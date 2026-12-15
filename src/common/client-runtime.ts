@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { IdempotencyMode, MessageMeta, MessageRequest, MessageType, TransportClientOptions } from "./types"
 import { ErrorCode } from "./error-code"
-import { MessagingError } from "./errors"
+import { MessagingError, TimeoutError } from "./errors"
 import { getDefaultLogger, NevoLogger } from "./logger"
 import { FastJsonStringifyCodec } from "./fast-json-codec"
 import { Codec, getCodec, getDefaultCodec, JsonCodec, MessagePackCodec } from "./codec"
@@ -38,6 +38,10 @@ export interface ClientCallOptions {
   headers?: Record<string, string>
   tenantId?: string
   timeoutMs?: number
+  /** Total time including encoding, connection waits, retries and backoff. */
+  deadlineMs?: number
+  attemptTimeoutMs?: number
+  maxAttempts?: number
   /** Cooperative cancellation: forwarded to the transport; aborting rejects with CANCELLED. */
   signal?: AbortSignal
 }
@@ -82,6 +86,55 @@ export async function runClientPipeline<T>(
   } catch (err) {
     circuitBreaker.onFailure(key, err)
     throw err
+  }
+}
+
+function cancellation(signal: AbortSignal): MessagingError {
+  return signal.reason instanceof TimeoutError ? signal.reason : new MessagingError(ErrorCode.CANCELLED, { message: "Request cancelled" })
+}
+function assertActive(signal?: AbortSignal) {
+  if (signal?.aborted) throw cancellation(signal)
+}
+
+function noop() {}
+
+/** Bound even uncooperative connection waits. Timed-out work must check the signal before sending. */
+function withTimeLimit<T>(
+  limit: number | undefined,
+  parent: AbortSignal | undefined,
+  service: string,
+  method: string,
+  run: (signal: AbortSignal | undefined, check: () => void) => Promise<T>,
+  startedAt?: number,
+  checkParent?: () => void
+): Promise<T> {
+  if (!limit && !parent) return run(undefined, noop)
+  checkParent?.()
+  if (parent?.aborted) return Promise.reject(cancellation(parent))
+  const clock = limit ? new AbortController() : undefined
+  const signal = clock && parent ? AbortSignal.any([parent, clock.signal]) : (clock?.signal ?? parent!)
+  const expiresAt = limit ? (startedAt ?? performance.now()) + limit : Infinity
+  const expire = () => clock?.abort(new TimeoutError(service, method, limit!))
+  // Synchronous work can postpone timer callbacks until after dispatch.
+  const check = () => {
+    checkParent?.()
+    if (clock && performance.now() >= expiresAt) expire()
+    assertActive(signal)
+  }
+  check()
+  const { promise, reject } = Promise.withResolvers<never>()
+  const abort = () => reject(cancellation(signal))
+  signal.addEventListener("abort", abort, { once: true })
+  const timer = clock ? setTimeout(expire, Math.ceil(expiresAt - performance.now())) : undefined
+  const cleanup = () => {
+    clearTimeout(timer)
+    signal.removeEventListener("abort", abort)
+  }
+  try {
+    return Promise.race([promise, run(signal, check)]).finally(cleanup)
+  } catch (error) {
+    cleanup()
+    throw error
   }
 }
 
@@ -139,6 +192,8 @@ export class ClientRuntime {
   private readonly idempotencyMode: IdempotencyMode
   readonly idempotencyCache: LruIdempotencyCache<IdempotencyEnvelope<unknown>>
   readonly devtoolsBus: DevToolsBus | null
+  private readonly deadlineMs?: number
+  private readonly attemptTimeoutMs?: number
   readonly timeoutMs: number
   readonly debug: boolean
   readonly defaultVersion: string
@@ -148,6 +203,8 @@ export class ClientRuntime {
   constructor(options: TransportClientOptions | undefined, runtime: ClientRuntimeOptions) {
     const opts = options ?? {}
     this.objectTransport = runtime.objectTransport === true
+    this.deadlineMs = opts.deadlineMs
+    this.attemptTimeoutMs = opts.attemptTimeoutMs
     this.transport = runtime.transport
     this.timeoutMs = (opts["timeoutMs"] as number | undefined) ?? opts.timeout ?? 20000
     this.debug = opts.debug === true
@@ -322,8 +379,45 @@ export class ClientRuntime {
     return labels
   }
 
+  private runTimed<T>(
+    spec: ClientQuerySpec | ClientEmitSpec,
+    retry: ResolvedRetryOptions,
+    startedAt: number | undefined,
+    action: (attempt: number, signal: AbortSignal | undefined, check: () => void) => Promise<T>
+  ): Promise<T> {
+    const { opts, serviceName, method } = spec
+    const total = opts?.deadlineMs ?? this.deadlineMs
+    const perAttempt = opts?.attemptTimeoutMs ?? this.attemptTimeoutMs
+    const attempts = opts?.maxAttempts
+    if (attempts !== undefined && (!Number.isSafeInteger(attempts) || attempts < 1)) throw new RangeError("maxAttempts must be a positive integer")
+    for (const limit of [total, perAttempt])
+      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0 || limit > 2147483647))
+        throw new RangeError("Invalid deadline or attempt timeout")
+    const options = attempts === undefined ? retry : { ...retry, maxAttempts: attempts }
+    return withTimeLimit(
+      total,
+      opts?.signal,
+      serviceName,
+      method,
+      (signal, check) =>
+        runClientPipeline(
+          this.circuitBreaker,
+          options,
+          this.breakerKey(serviceName, method),
+          (attempt, outer) =>
+            withTimeLimit(perAttempt, outer, serviceName, method, (inner, checkAttempt) => action(attempt, inner, checkAttempt), undefined, check),
+          undefined,
+          signal
+        ),
+      startedAt
+    )
+  }
+
   async query<T>(spec: ClientQuerySpec): Promise<T> {
     const { serviceName, method, params, opts, send, mapError } = spec
+    assertActive(opts?.signal)
+    const deadlineMs = opts?.deadlineMs ?? this.deadlineMs
+    const startedAt = deadlineMs === undefined ? undefined : performance.now()
     const labels = metricsEnabled(this.metrics) ? this.metricLabels(serviceName, method) : undefined
     if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientCalls, labels)
     const mode = opts?.idempotencyMode ?? this.idempotencyMode
@@ -335,6 +429,8 @@ export class ClientRuntime {
     const fingerprint = cacheKey ? payloadFingerprint(params) : undefined
     const entry = cacheKey ? this.idempotencyCache.get(cacheKey) : undefined
     if (entry) {
+      assertActive(opts?.signal)
+      if (startedAt !== undefined && performance.now() - startedAt >= deadlineMs!) throw new TimeoutError(serviceName, method, deadlineMs!)
       // The key must not alias a response produced for a different payload.
       if (entry.f !== undefined && entry.f !== fingerprint) {
         throw new MessagingError(ErrorCode.IDEMPOTENCY_KEY_CONFLICT, {
@@ -347,11 +443,11 @@ export class ClientRuntime {
     const retryIdemKey = supplied || (mode === "auto" ? uuidv7() : undefined)
 
     const result = await this.shutdown.trackInflight(() =>
-      runClientPipeline<T>(
-        this.circuitBreaker,
+      this.runTimed<T>(
+        spec,
         retryIdemKey ? this.retryOptions : { ...this.retryOptions, enabled: false },
-        this.breakerKey(serviceName, method),
-        async (attempt, signal) => {
+        startedAt,
+        async (attempt, signal, check) => {
           const startMs = Date.now()
           let request: EncodedRequest | undefined
           const span = this.traceEnabled
@@ -371,7 +467,9 @@ export class ClientRuntime {
               idempotencyKey: retryIdemKey,
               headers: { ...(opts?.headers ?? {}), "nevo-attempt": String(attempt) }
             })
+            check()
             const envelope = await send(request, attempt, signal)
+            check()
             const value = this.unwrap<T>(envelope, serviceName)
             span?.setStatus({ code: 1 })
             publishClientEvent(this.devtoolsBus, {
@@ -418,9 +516,7 @@ export class ClientRuntime {
               })
             }
           }
-        },
-        undefined,
-        opts?.signal
+        }
       )
     )
 
@@ -430,6 +526,9 @@ export class ClientRuntime {
 
   async emit(spec: ClientEmitSpec): Promise<void> {
     const { serviceName, method, params, opts, send, mapError } = spec
+    assertActive(opts?.signal)
+    const deadlineMs = opts?.deadlineMs ?? this.deadlineMs
+    const startedAt = deadlineMs === undefined ? undefined : performance.now()
     const labels = metricsEnabled(this.metrics) ? this.metricLabels(serviceName, method) : undefined
     if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientCalls, labels)
     const mode = opts?.idempotencyMode ?? this.idempotencyMode
@@ -439,25 +538,20 @@ export class ClientRuntime {
     // caller supplied an idempotency key the server can dedupe on.
     const retryOptions = idemKey && opts?.idempotencyKey ? this.retryOptions : { ...this.retryOptions, enabled: false }
     return this.shutdown.trackInflight(() =>
-      runClientPipeline<void>(
-        this.circuitBreaker,
-        retryOptions,
-        this.breakerKey(serviceName, method),
-        async (attempt, signal) => {
-          try {
-            if (signal?.aborted) {
-              throw new MessagingError(ErrorCode.CANCELLED, { message: `Emit to ${serviceName}.${method} was aborted before dispatch` })
-            }
-            if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientAttempts, labels)
-            const request = await this.prepare(method, params, spec.type ?? "emit", { ...opts, idempotencyKey: idemKey })
-            await send(request, attempt, signal)
-          } catch (raw) {
-            throw mapError ? mapError(raw) : raw
+      this.runTimed<void>(spec, retryOptions, startedAt, async (attempt, signal, check) => {
+        try {
+          if (signal?.aborted) {
+            throw new MessagingError(ErrorCode.CANCELLED, { message: `Emit to ${serviceName}.${method} was aborted before dispatch` })
           }
-        },
-        undefined,
-        opts?.signal
-      )
+          if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientAttempts, labels)
+          const request = await this.prepare(method, params, spec.type ?? "emit", { ...opts, idempotencyKey: idemKey })
+          check()
+          await send(request, attempt, signal)
+          check()
+        } catch (raw) {
+          throw mapError ? mapError(raw) : raw
+        }
+      })
     )
   }
 

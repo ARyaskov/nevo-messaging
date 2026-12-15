@@ -229,6 +229,8 @@ export interface TransportClientOptions {
   codec?: import("./codec").Codec | string
   logger?: import("./logger").NevoLogger
   backoff?: BackoffOptions
+  deadlineMs?: number
+  attemptTimeoutMs?: number
   idempotencyMode?: IdempotencyMode
   retry?: RetryOptions
   circuitBreaker?: CircuitBreakerOptions

@@ -421,9 +421,18 @@ export class NevoHttpClient {
       method,
       params,
       opts,
-      mapError: (err: any) => (err?.message === "timeout" ? new TimeoutError(serviceName, method, opts?.timeoutMs ?? this.timeoutMs) : err),
+      mapError: (err: any) =>
+        err?.message === "timeout" ? new TimeoutError(serviceName, method, opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.timeoutMs) : err,
       send: async (request, _attempt, signal) => {
-        const res = await this.sendBuffer(endpoint, request.payload, this.codec.contentType, request.encoding, undefined, opts?.timeoutMs, signal)
+        const res = await this.sendBuffer(
+          endpoint,
+          request.payload,
+          this.codec.contentType,
+          request.encoding,
+          undefined,
+          opts?.attemptTimeoutMs ?? opts?.timeoutMs,
+          signal
+        )
         let envelope: unknown
         try {
           const decompressed = await this.decompressResponse(res)
@@ -461,7 +470,15 @@ export class NevoHttpClient {
       params,
       opts,
       send: async (request, _attempt, signal) => {
-        const res = await this.sendBuffer(endpoint, request.payload, this.codec.contentType, request.encoding, undefined, opts?.timeoutMs, signal)
+        const res = await this.sendBuffer(
+          endpoint,
+          request.payload,
+          this.codec.contentType,
+          request.encoding,
+          undefined,
+          opts?.attemptTimeoutMs ?? opts?.timeoutMs,
+          signal
+        )
         if (res.status >= 400) throw httpStatusToError(res.status, serviceName, res.headers)
       }
     })
@@ -477,7 +494,15 @@ export class NevoHttpClient {
       opts: { ...opts, headers: { ...(opts?.headers ?? {}), "nevo-service": serviceName } },
       type: "sub",
       send: async (request, _attempt, signal) => {
-        const res = await this.sendBuffer(endpoint, request.payload, this.codec.contentType, request.encoding, undefined, opts?.timeoutMs, signal)
+        const res = await this.sendBuffer(
+          endpoint,
+          request.payload,
+          this.codec.contentType,
+          request.encoding,
+          undefined,
+          opts?.attemptTimeoutMs ?? opts?.timeoutMs,
+          signal
+        )
         if (res.status >= 400) throw httpStatusToError(res.status, serviceName, res.headers)
       }
     })
@@ -494,7 +519,15 @@ export class NevoHttpClient {
       opts,
       type: "broadcast",
       send: async (request, _attempt, signal) => {
-        const res = await this.sendBuffer(endpoint, request.payload, this.codec.contentType, request.encoding, undefined, opts?.timeoutMs, signal)
+        const res = await this.sendBuffer(
+          endpoint,
+          request.payload,
+          this.codec.contentType,
+          request.encoding,
+          undefined,
+          opts?.attemptTimeoutMs ?? opts?.timeoutMs,
+          signal
+        )
         if (res.status >= 400) throw httpStatusToError(res.status, DEFAULT_BROADCAST_TOPIC, res.headers)
       }
     })

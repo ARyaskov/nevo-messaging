@@ -89,11 +89,16 @@ export class NevoSocketClient {
       method,
       params,
       opts,
-      send: (request) => {
+      send: (request, _attempt, signal) => {
         const socket = this.getSocket(serviceName)
-        const timeout = opts?.timeoutMs ?? this.runtime.timeoutMs
+        const timeout = opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.runtime.timeoutMs
         const { promise, resolve, reject } = Promise.withResolvers<unknown>()
         let settled = false
+        const abort = () => {
+          settled = true
+          reject(new MessagingError(ErrorCode.CANCELLED))
+        }
+        signal?.addEventListener("abort", abort, { once: true })
         socket.timeout(timeout).emit("nevo:query", request.envelope, (timeoutErr: any, response: any) => {
           if (settled) return
           settled = true
@@ -103,7 +108,7 @@ export class NevoSocketClient {
           }
           resolve(response)
         })
-        return promise
+        return promise.finally(() => signal?.removeEventListener("abort", abort))
       }
     })
   }

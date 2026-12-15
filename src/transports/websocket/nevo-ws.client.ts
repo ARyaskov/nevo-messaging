@@ -28,7 +28,6 @@ export interface NevoWsClientOptions extends TransportClientOptions {
 interface PendingQuery {
   resolve: (value: unknown) => void
   reject: (err: unknown) => void
-  timer: NodeJS.Timeout
 }
 
 interface ServiceSocket {
@@ -76,7 +75,12 @@ export class NevoWsClient {
     return this.runtime.encodeSync(method, params, type, opts)
   }
 
-  private async getSocket(serviceName: string): Promise<ServiceSocket> {
+  private cancelled(serviceName: string): MessagingError {
+    return new MessagingError(ErrorCode.CANCELLED, { message: `WebSocket request to "${serviceName}" was cancelled` })
+  }
+
+  private async getSocket(serviceName: string, signal?: AbortSignal): Promise<ServiceSocket> {
+    if (signal?.aborted) throw this.cancelled(serviceName)
     if (this.closed) throw new MessagingError(ErrorCode.CONNECTION_LOST, { message: "WebSocket client is closed" })
     const normalized = normalizeServiceName(serviceName)
     const url = this.serviceUrls.get(normalized)
@@ -101,8 +105,23 @@ export class NevoWsClient {
       }
       this.sockets.set(normalized, entry)
     }
-    await this.openSocket(normalized, entry)
-    return entry
+    const opening = this.openSocket(normalized, entry)
+    if (!signal) {
+      await opening
+      return entry
+    }
+    // The socket opening is shared. Cancel only this call's wait.
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
+    const abort = () => reject(this.cancelled(serviceName))
+    signal.addEventListener("abort", abort, { once: true })
+    if (signal.aborted) abort()
+    void opening.then(resolve, reject)
+    try {
+      await promise
+      return entry
+    } finally {
+      signal.removeEventListener("abort", abort)
+    }
   }
 
   private cancelReconnect(entry: ServiceSocket): void {
@@ -111,10 +130,7 @@ export class NevoWsClient {
   }
 
   private rejectPending(entry: ServiceSocket, reason: MessagingError): void {
-    for (const pending of entry.pending.values()) {
-      clearTimeout(pending.timer)
-      pending.reject(reason)
-    }
+    for (const pending of entry.pending.values()) pending.reject(reason)
     entry.pending.clear()
   }
 
@@ -216,13 +232,11 @@ export class NevoWsClient {
     const uuid = envelope?.uuid
     if (uuid && entry.pending.has(uuid)) {
       const pending = entry.pending.get(uuid)!
-      entry.pending.delete(uuid)
-      clearTimeout(pending.timer)
       pending.resolve(envelope)
       return
     }
 
-    if (!envelope?.method) return
+    if (!envelope?.method || envelope.meta?.type === "query") return
     for (const [, handlers] of entry.subscriptions) {
       for (const h of handlers) {
         try {
@@ -239,21 +253,34 @@ export class NevoWsClient {
       method,
       params,
       opts,
-      send: async (request) => {
-        const entry = await this.getSocket(serviceName)
+      send: async (request, _attempt, signal) => {
+        const entry = await this.getSocket(serviceName, signal)
+        if (signal?.aborted) throw this.cancelled(serviceName)
         const { promise, resolve, reject } = Promise.withResolvers<unknown>()
-        const timeout = opts?.timeoutMs ?? this.runtime.timeoutMs
-        const timer = setTimeout(() => {
+        const timeout = opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.runtime.timeoutMs
+        const cleanup = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", abort)
           entry.pending.delete(request.uuid)
-          reject(new TimeoutError(serviceName, method, timeout))
-        }, timeout)
-        entry.pending.set(request.uuid, { resolve, reject, timer })
+        }
+        const fail = (error: unknown) => {
+          cleanup()
+          reject(error)
+        }
+        const abort = () => fail(this.cancelled(serviceName))
+        const timer = setTimeout(() => fail(new TimeoutError(serviceName, method, timeout)), timeout)
+        entry.pending.set(request.uuid, {
+          resolve: (value) => {
+            cleanup()
+            resolve(value)
+          },
+          reject: fail
+        })
+        signal?.addEventListener("abort", abort, { once: true })
         try {
           entry.socket.send(request.payload)
         } catch (error) {
-          clearTimeout(timer)
-          entry.pending.delete(request.uuid)
-          reject(error)
+          fail(error)
         }
         return promise
       }
@@ -267,8 +294,9 @@ export class NevoWsClient {
       method,
       params,
       opts,
-      send: async (request) => {
-        const entry = await this.getSocket(serviceName)
+      send: async (request, _attempt, signal) => {
+        const entry = await this.getSocket(serviceName, signal)
+        if (signal?.aborted) throw this.cancelled(serviceName)
         entry.socket.send(request.payload)
       }
     })
@@ -282,8 +310,9 @@ export class NevoWsClient {
       params,
       opts,
       type: "sub",
-      send: async (request) => {
-        const entry = await this.getSocket(serviceName)
+      send: async (request, _attempt, signal) => {
+        const entry = await this.getSocket(serviceName, signal)
+        if (signal?.aborted) throw this.cancelled(serviceName)
         entry.socket.send(request.payload)
       }
     })
@@ -298,8 +327,9 @@ export class NevoWsClient {
       params,
       opts,
       type: "broadcast",
-      send: async (request) => {
-        const entry = await this.getSocket(first)
+      send: async (request, _attempt, signal) => {
+        const entry = await this.getSocket(first, signal)
+        if (signal?.aborted) throw this.cancelled(first)
         entry.socket.send(request.payload)
       }
     })

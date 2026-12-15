@@ -107,3 +107,13 @@ Every retried attempt increments `nevo_messaging_retries_total{service,method}`.
 
 - No global "retry budget" or rate cap (don't retry more than X%). This level of control is intentionally left to the [circuit breaker](./circuit-breaker.md) and [adaptive tuner](./adaptive.md).
 - No callback-style `retryOn` predicate — pass a list of `ErrorCode` numbers.
+
+### Operation time budget
+
+Set `deadlineMs` on a network client or call to bound the whole operation
+including connection waits, retries and backoff. `attemptTimeoutMs` bounds
+each attempt. A call can set `maxAttempts` without enabling retries for
+non-retryable sends. Existing `timeoutMs` remains the transport timeout
+when no attempt override is specified. A deadline expires with `TIMEOUT`,
+while an external abort returns `CANCELLED`. The server may still finish
+work it already received.

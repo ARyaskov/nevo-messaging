@@ -72,7 +72,7 @@ export class NevoHttp2Client {
       method,
       params,
       opts,
-      send: (request) => this.sendOverStream(normalized, serviceName, method, request, opts)
+      send: (request, _attempt, signal) => this.sendOverStream(normalized, serviceName, method, request, opts, signal)
     })
   }
 
@@ -81,10 +81,14 @@ export class NevoHttp2Client {
     serviceName: string,
     method: string,
     request: EncodedRequest,
-    opts?: ClientCallOptions
+    opts?: ClientCallOptions,
+    signal?: AbortSignal
   ): Promise<unknown> {
+    const cancelled = () => new MessagingError(ErrorCode.CANCELLED, { message: `HTTP/2 request to ${serviceName}.${method} was cancelled` })
+    if (signal?.aborted) throw cancelled()
     const entry = await this.getSession(serviceName)
-    const timeout = opts?.timeoutMs ?? this.runtime.timeoutMs
+    if (signal?.aborted) throw cancelled()
+    const timeout = opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.runtime.timeoutMs
     const path = `${entry.url.pathname.replace(/\/+$/, "")}/${normalized}${DEFAULT_EVENTS_SUFFIX}`
     const headers: http2.OutgoingHttpHeaders = {
       ":method": "POST",
@@ -97,23 +101,36 @@ export class NevoHttp2Client {
 
     const { promise, resolve, reject } = Promise.withResolvers<unknown>()
     const stream = entry.session.request(headers)
-    const timer = setTimeout(() => {
-      stream.close(http2.constants.NGHTTP2_CANCEL)
-      reject(new TimeoutError(serviceName, method, timeout))
-    }, timeout)
-
     const chunks: Buffer[] = []
     let received = 0
     let respEncoding: string | undefined
     let status = 0
+    let ended = false
+    let settled = false
+
+    const finish = (error?: unknown, value?: unknown) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", abort)
+      chunks.length = 0
+      if (error !== undefined) reject(error)
+      else resolve(value)
+    }
+    const cancelStream = (error: unknown) => {
+      finish(error)
+      if (!stream.closed && !stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
+    }
+    const abort = () => cancelStream(cancelled())
+    const timer = setTimeout(() => cancelStream(new TimeoutError(serviceName, method, timeout)), timeout)
+    signal?.addEventListener("abort", abort, { once: true })
 
     stream.on("response", (h) => {
+      if (settled) return
       status = Number(h[":status"]) || 0
       const declared = Number(h["content-length"])
       if (Number.isFinite(declared) && declared > this.runtime.maxPayloadBytes) {
-        clearTimeout(timer)
-        stream.close(http2.constants.NGHTTP2_CANCEL)
-        reject(
+        cancelStream(
           new MessagingError(ErrorCode.PAYLOAD_TOO_LARGE, {
             message: `Response content-length ${declared}B exceeds ${this.runtime.maxPayloadBytes}B`,
             size: declared,
@@ -126,11 +143,10 @@ export class NevoHttp2Client {
       respEncoding = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined
     })
     stream.on("data", (c: Buffer) => {
+      if (settled) return
       received += c.length
       if (received > this.runtime.maxPayloadBytes) {
-        clearTimeout(timer)
-        stream.close(http2.constants.NGHTTP2_CANCEL)
-        reject(
+        cancelStream(
           new MessagingError(ErrorCode.PAYLOAD_TOO_LARGE, {
             message: `Response body exceeds ${this.runtime.maxPayloadBytes}B`,
             limit: this.runtime.maxPayloadBytes
@@ -140,39 +156,43 @@ export class NevoHttp2Client {
       }
       chunks.push(c)
     })
-    let ended = false
     stream.on("end", () => {
       ended = true
-      clearTimeout(timer)
+      if (settled) return
       void (async () => {
         try {
           const body = Buffer.concat(chunks, received)
+          chunks.length = 0
           const envelope = body.byteLength === 0 ? undefined : await this.runtime.decodeAsync(body, respEncoding)
           if (status >= 400 && !(envelope as any)?.params?.error) {
-            reject(httpStatusToError(status, serviceName))
+            finish(httpStatusToError(status, serviceName))
             return
           }
-          resolve(envelope)
+          finish(undefined, envelope)
         } catch (err: any) {
           if (status >= 400) {
-            reject(httpStatusToError(status, serviceName))
+            finish(httpStatusToError(status, serviceName))
             return
           }
-          reject(err instanceof MessagingError ? err : new MessagingError(ErrorCode.PARSE_ERROR, { message: err?.message ?? "decode failed" }))
+          finish(err instanceof MessagingError ? err : new MessagingError(ErrorCode.PARSE_ERROR, { message: err?.message ?? "decode failed" }))
         }
       })()
     })
-    stream.on("error", (err: any) => {
-      clearTimeout(timer)
-      reject(
-        err instanceof MessagingError ? err : new MessagingError(ErrorCode.CONNECTION_LOST, { message: err?.message ?? "stream error" }, serviceName)
+    stream.on("error", (err: unknown) => {
+      finish(
+        err instanceof MessagingError
+          ? err
+          : new MessagingError(ErrorCode.CONNECTION_LOST, { message: (err as Error)?.message ?? "stream error" }, serviceName)
       )
     })
     stream.on("close", () => {
-      clearTimeout(timer)
-      if (!ended) reject(new MessagingError(ErrorCode.CONNECTION_LOST, { message: "HTTP/2 stream closed before the reply ended" }, serviceName))
+      if (!ended) finish(new MessagingError(ErrorCode.CONNECTION_LOST, { message: "HTTP/2 stream closed before the reply ended" }, serviceName))
     })
-    stream.end(request.payload)
+    try {
+      stream.end(request.payload)
+    } catch (error) {
+      cancelStream(error)
+    }
     return promise
   }
 

@@ -14,6 +14,7 @@ import {
   CompressionOptions,
   SecurityOptions,
   TracingOptions,
+  type TransportClientOptions,
   NevoLogger
 } from "../../common"
 import { getKafkaModule } from "../optional-deps"
@@ -27,7 +28,10 @@ interface TopicCacheEntry {
 const ADMIN_TOPICS_CACHE = new Map<string, TopicCacheEntry>()
 const ADMIN_TOPICS_CACHE_TTL_MS = 60_000
 
-export interface KafkaClientFactoryOptions {
+export interface KafkaClientFactoryOptions extends Pick<
+  TransportClientOptions,
+  "deadlineMs" | "attemptTimeoutMs" | "idempotencyMode" | "metrics" | "devtools" | "devtoolsRegistry"
+> {
   clientIdPrefix: string
   groupIdPrefix?: string
   serviceName?: string
@@ -319,6 +323,12 @@ export const createNevoKafkaClient = (serviceNames: string[], options: KafkaClie
       return new NevoKafkaClient(kafkaClient, serviceNames, {
         timeoutMs: mergedOptions.timeoutMs,
         batch: mergedOptions.batch,
+        deadlineMs: mergedOptions.deadlineMs,
+        attemptTimeoutMs: mergedOptions.attemptTimeoutMs,
+        idempotencyMode: mergedOptions.idempotencyMode,
+        metrics: mergedOptions.metrics,
+        devtools: mergedOptions.devtools,
+        devtoolsRegistry: mergedOptions.devtoolsRegistry,
         debug: mergedOptions.debug,
         serviceName: mergedOptions.serviceName || mergedOptions.clientIdPrefix,
         instanceId: mergedOptions.instanceId,

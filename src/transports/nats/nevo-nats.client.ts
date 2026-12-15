@@ -233,8 +233,26 @@ export class NevoNatsClient implements OnModuleDestroy {
       params,
       opts,
       mapError: (err: any) => (err?.code === "TIMEOUT" ? new TimeoutError(serviceName, method, opts?.timeoutMs ?? this.timeoutMs) : err),
-      send: async (request) => {
+      send: async (request, _attempt, signal) => {
         const nc = await this.ensureConnection()
+        if (signal?.aborted) throw new MessagingError(ErrorCode.CANCELLED)
+        if (signal) {
+          const inbox = getNatsModule().createInbox()
+          const sub = nc.subscribe(inbox, { max: 1, timeout: opts?.attemptTimeoutMs ?? opts?.timeoutMs ?? this.timeoutMs })
+          const stop = () => sub.unsubscribe()
+          signal.addEventListener("abort", stop, { once: true })
+          try {
+            nc.publish(subject, request.payload, { reply: inbox, headers: this.toNatsHeaders(request.meta.headers, request.encoding) })
+            for await (const msg of sub) {
+              if (msg.headers?.code === 503 && !msg.data.length) throw new MessagingError(ErrorCode.SERVICE_UNAVAILABLE, { retryable: true })
+              return await this.decodeReply(msg.data, msg.headers)
+            }
+            throw new MessagingError(ErrorCode.CANCELLED)
+          } finally {
+            signal.removeEventListener("abort", stop)
+            stop()
+          }
+        }
         const msg = await nc.request(subject, request.payload, {
           timeout: opts?.timeoutMs ?? this.timeoutMs,
           headers: this.toNatsHeaders(request.meta.headers, request.encoding)
@@ -268,8 +286,9 @@ export class NevoNatsClient implements OnModuleDestroy {
       method,
       params,
       opts,
-      send: async (request) => {
+      send: async (request, _attempt, signal) => {
         const nc = await this.ensureConnection()
+        if (signal?.aborted) throw new MessagingError(ErrorCode.CANCELLED)
         nc.publish(subject, request.payload, { headers: this.toNatsHeaders(request.meta.headers, request.encoding) })
         await nc.flush()
       }
@@ -285,8 +304,9 @@ export class NevoNatsClient implements OnModuleDestroy {
       params,
       opts,
       type: "sub",
-      send: async (request) => {
+      send: async (request, _attempt, signal) => {
         const nc = await this.ensureConnection()
+        if (signal?.aborted) throw new MessagingError(ErrorCode.CANCELLED)
         nc.publish(subject, request.payload, { headers: this.toNatsHeaders(request.meta.headers, request.encoding) })
         await nc.flush()
       }
