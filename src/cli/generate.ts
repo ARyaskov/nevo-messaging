@@ -41,7 +41,8 @@ function pascalCase(s: string): string {
 function schemaToTs(schema: SchemaDescriptor | null | undefined, depth = 0): string {
   if (!schema) return "unknown"
   if (depth > 10) return "unknown"
-  if (schema.kind === "class-validator") return schema.className && SAFE_IDENTIFIER.test(schema.className) ? schema.className : "unknown"
+  // A reflected DTO name has no import binding in a standalone client.
+  if (schema.kind === "class-validator") return "unknown"
   if (schema.kind === "json-schema") return "unknown"
   if (schema.kind === "unknown") return "unknown"
   if (schema.kind === "zod") return zodShapeToTs(schema.shape, depth)
@@ -132,10 +133,19 @@ export function generateContractModule(contract: ServiceContract, opts?: Generat
   lines.push("")
   lines.push(`export interface ${baseName} {`)
 
+  const versions = new Map<string, number>()
+  for (const m of contract.methods) versions.set(m.signalName, (versions.get(m.signalName) ?? 0) + 1)
+  const emitted = new Set<string>()
   for (const m of contract.methods) {
     const params = schemaToTs(m.paramsSchema)
     const result = schemaToTs(m.resultSchema)
-    lines.push(`  ${tsName(m.signalName)}: { params: ${params}; result: ${result} }`)
+    const keys = versions.get(m.signalName) === 1 ? [m.signalName] : [m.signalName + "@" + m.version]
+    if (versions.get(m.signalName)! > 1 && m.version === "v1") keys.push(m.signalName)
+    for (const key of keys) {
+      if (emitted.has(key)) throw new Error("Duplicate contract method: " + key)
+      emitted.add(key)
+      lines.push(`  ${tsName(key)}: { params: ${params}; result: ${result} }`)
+    }
   }
   lines.push(`}`)
   lines.push("")

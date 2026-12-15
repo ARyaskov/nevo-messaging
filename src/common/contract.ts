@@ -186,6 +186,10 @@ function unionOptions(def: any): unknown[] {
   return []
 }
 
+export function describeMethod(signalName: string, version: string | undefined, params: unknown, result: unknown): ContractMethodDescriptor {
+  return { signalName, version: version || DEFAULT_METHOD_VERSION, paramsSchema: describeSchema(params), resultSchema: describeSchema(result) }
+}
+
 export function buildContract(
   serviceName: string,
   methodRegistry: ServiceMethodMapping,
@@ -195,12 +199,7 @@ export function buildContract(
   for (const [signalName, handler] of Object.entries(methodRegistry)) {
     if (signalName.startsWith("nevo.")) continue
     const h = handler as ServiceMethodHandler
-    methods.push({
-      signalName,
-      version: h.version || DEFAULT_METHOD_VERSION,
-      paramsSchema: describeSchema(h.schema ?? (h.options as any)?.schema),
-      resultSchema: describeSchema(h.resultSchema ?? (h.options as any)?.resultSchema)
-    })
+    methods.push(describeMethod(signalName, h.version, h.schema ?? h.options?.schema, h.resultSchema ?? h.options?.resultSchema))
   }
   return {
     protocol: CONTRACT_PROTOCOL_VERSION,

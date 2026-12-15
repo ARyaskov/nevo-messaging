@@ -105,6 +105,18 @@ function serializeZodIssues(err: unknown): unknown {
   return err
 }
 
+/** Validate the final public value without exposing internal validation errors. */
+export function validateResult(schema: unknown, value: unknown): void {
+  if (!schema) return
+  const validator = toValidator(schema)
+  if (!validator) throw new MessagingError(ErrorCode.INTERNAL, { message: "Unsupported result schema", retryable: false })
+  try {
+    validator.parse(value)
+  } catch {
+    throw new MessagingError(ErrorCode.INTERNAL, { message: "Result schema validation failed", retryable: false })
+  }
+}
+
 export function Schema(schema: unknown): MethodDecorator {
   return (target, propertyKey) => {
     const ctorOrTarget: any = (target as any).constructor ?? target

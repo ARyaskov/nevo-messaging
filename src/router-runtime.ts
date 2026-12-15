@@ -21,13 +21,13 @@ import { TwoTierIdempotency } from "./common/idempotency-runtime"
 import type { IdempotencyEnvelope, IdempotencyStore } from "./common/idempotency-store"
 import { AuditLog } from "./common/audit-log"
 import { ReplayGuard } from "./common/replay-protection"
-import { getSchemaFor, toValidator } from "./common/schema"
+import { getSchemaFor, toValidator, validateResult } from "./common/schema"
 import { parseMethod, isVersionCompatible, DEFAULT_METHOD_VERSION } from "./common/version"
 import { getDefaultMetrics, methodLabel } from "./common/metrics"
 import { getDefaultTracer, runWithSpan, SpanLike } from "./common/tracing"
 import { DlqRouter } from "./common/dlq"
 import { RateLimiter, resolveRateLimiter, RateLimiterOptions } from "./common/rate-limit"
-import { NEVO_CONTRACT_METHOD, ContractMethodDescriptor } from "./common/contract"
+import { NEVO_CONTRACT_METHOD, CONTRACT_PROTOCOL_VERSION, describeMethod, ContractMethodDescriptor } from "./common/contract"
 import { NEVO_HEALTH_METHOD, NEVO_LIVENESS_METHOD, NEVO_READINESS_METHOD, HealthRegistry } from "./common/health"
 import { getDevToolsBus, DevToolsBus } from "./common/devtools"
 import { getDevToolsRegistry, describeMethodsFromSignals } from "./common/devtools-registry"
@@ -68,6 +68,7 @@ export interface NevoRuntimeOptions {
   rateLimit?: RateLimiterOptions | RateLimiter
   health?: HealthRegistry
   devtools?: DevToolsBus | boolean
+  validateResults?: boolean
   disableBuiltinHandlers?: boolean
 }
 
@@ -222,7 +223,10 @@ export class RouterRuntime {
       }
       arr.push(s)
       if (!s.signalName.startsWith("nevo.")) {
-        this.contractDescriptors.push({ signalName: s.signalName, version: s.version || DEFAULT_METHOD_VERSION })
+        const types = Array.isArray(this.serviceType) ? this.serviceType : [this.serviceType]
+        const owner = types.find((t) => typeof t.prototype?.[s.methodName] === "function")
+        const schema = s.options?.schema ?? (owner && getSchemaFor(owner.prototype, s.methodName))
+        this.contractDescriptors.push(describeMethod(s.signalName, s.version, schema, s.options?.resultSchema))
         this.signalNames.push(s.signalName)
       }
     }
@@ -279,7 +283,7 @@ export class RouterRuntime {
   private async handleBuiltin(parsedName: string, method: string, uuid: string, meta?: MessageMeta): Promise<MessageResponse | null> {
     if (parsedName === NEVO_CONTRACT_METHOD) {
       const contract = {
-        protocol: "1",
+        protocol: CONTRACT_PROTOCOL_VERSION,
         serviceName: this.serviceName,
         serviceVersion: this.options.serviceVersion,
         instanceId: this.options.instanceId,
@@ -529,6 +533,7 @@ export class RouterRuntime {
     }
 
     const transformedResult = signalHandler.resultTransformer ? signalHandler.resultTransformer(result) : result
+    if (this.options.validateResults) validateResult(signalHandler.options?.resultSchema, transformedResult)
     return {
       response: { uuid, method, params: { result: transformedResult as any }, meta },
       result: transformedResult,

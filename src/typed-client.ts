@@ -51,7 +51,7 @@ export interface QueryEmitClient {
  * does not intersect the raw client type, so arbitrary method strings never
  * type-check; the raw client stays reachable through {@link TypedClient._raw}.
  */
-export interface TypedClient<TContract extends ServiceContractShape, TClient extends QueryEmitClient = QueryEmitClient> {
+export interface TypedClient<TContract extends Record<keyof TContract, ContractMethod>, TClient extends QueryEmitClient = QueryEmitClient> {
   /** Request/response against `method`, with params and result inferred from the contract. */
   query<K extends keyof TContract & string>(
     service: string,
@@ -68,7 +68,7 @@ export interface TypedClient<TContract extends ServiceContractShape, TClient ext
 }
 
 /** Wrap a transport client in a typed facade for `TContract` (a pure type-level wrapper). */
-export function typed<TContract extends ServiceContractShape, TClient extends QueryEmitClient = QueryEmitClient>(
+export function typed<TContract extends Record<keyof TContract, ContractMethod>, TClient extends QueryEmitClient = QueryEmitClient>(
   client: TClient
 ): TypedClient<TContract, TClient> {
   return {

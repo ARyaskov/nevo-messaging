@@ -178,3 +178,11 @@ The contract reports both versions in `methods`. Clients can negotiate the versi
 - [openapi.md](./openapi.md) — render the contract to OpenAPI 3.0 or AsyncAPI 2.6
 - [schema.md](./schema.md) — `@Schema` decorator details
 - [discovery.md](./discovery.md) — how `capabilities` flows through heartbeats
+
+### Runtime and client agreement
+
+Decorated routers publish the declared input and output schemas at registration.
+Set `validateResults: true` in runtime options to check transformed handler
+results before caching. An invalid result is a non-retryable internal error.
+For a signal with several versions the generator emits distinct keys such as
+`lookup@v1` and `lookup@v2`. The v1 entry also keeps the unqualified name.

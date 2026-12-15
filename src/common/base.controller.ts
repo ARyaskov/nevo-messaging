@@ -21,7 +21,7 @@ import { LruIdempotencyCache } from "./idempotency"
 import type { IdempotencyEnvelope, IdempotencyStore } from "./idempotency-store"
 import { TwoTierIdempotency } from "./idempotency-runtime"
 import { ReplayGuard } from "./replay-protection"
-import { getSchemaFor, toValidator } from "./schema"
+import { getSchemaFor, toValidator, validateResult } from "./schema"
 import { isVersionCompatible, parseMethod, DEFAULT_METHOD_VERSION } from "./version"
 import { getDefaultMetrics, methodLabel } from "./metrics"
 import { getDefaultTracer, NevoTracer, runWithSpan, SpanLike } from "./tracing"
@@ -70,6 +70,7 @@ export abstract class BaseMessageController {
   protected readonly defaultVersion: string
   protected readonly rateLimiter: RateLimiter
   private readonly ownsRateLimiter: boolean
+  private readonly validateResults: boolean
   private readonly disableBuiltinHandlers: boolean
   protected readonly healthRegistry?: HealthRegistry
   protected readonly instanceId?: string
@@ -102,12 +103,14 @@ export abstract class BaseMessageController {
       instanceId?: string
       serviceVersion?: string
       capabilities?: string[]
+      validateResults?: boolean
       disableBuiltinHandlers?: boolean
       devtools?: DevToolsBus | boolean
       /** Append-only audit log of every request/response. */
       auditLog?: AuditLog
     }
   ) {
+    this.validateResults = options?.validateResults === true
     this.serviceName = serviceName
     this.serviceInstances = serviceInstances || []
     this.beforeHook = options?.onBefore
@@ -336,6 +339,7 @@ export abstract class BaseMessageController {
         )
       : await invokeWithSpan(null)
     const formattedResult = await this.formatResult(result)
+    if (this.validateResults) validateResult(handler.resultSchema ?? handler.options?.resultSchema, formattedResult)
 
     return { response: { uuid, method, params: { result: formattedResult as any }, meta }, result: formattedResult }
   }
