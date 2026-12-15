@@ -1,3 +1,5 @@
+import { MessagingError } from "./errors"
+import { ErrorCode } from "./error-code"
 import { Worker } from "node:worker_threads"
 import * as os from "node:os"
 import { NevoLogger } from "./logger"
@@ -109,13 +111,18 @@ export interface CompressionWorkerOptions {
   enabled?: boolean
   poolSize?: number
   threshold?: number
+  maxPendingJobs?: number
+  maxPendingBytes?: number
   logger?: NevoLogger
 }
 
 let cfg: CompressionWorkerOptions = {}
 
 export function configureCompressionWorker(opts: CompressionWorkerOptions): void {
-  cfg = opts
+  for (const value of [opts.poolSize, opts.maxPendingJobs, opts.maxPendingBytes]) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new RangeError("Worker capacity must be a positive integer")
+  }
+  cfg = { ...opts }
   if (opts.enabled) getPool(opts.poolSize ?? Math.max(1, Math.min(4, os.cpus().length - 1)))
 }
 
@@ -133,38 +140,53 @@ function transferableCopy(data: Uint8Array): Uint8Array {
   return copy
 }
 
-export async function workerCompress(data: Uint8Array, encoding: "gzip" | "deflate" | "zstd", level?: number): Promise<Uint8Array> {
-  const pooled = pickWorker()
-  if (!pooled) throw new Error("Compression worker pool not initialized; call configureCompressionWorker first")
-  const id = ++jobCounter
-  const pending = pendingByWorker.get(pooled.worker)!
-  const { promise, resolve, reject } = Promise.withResolvers<Uint8Array>()
-  pending.set(id, { resolve, reject })
-  const transferable = transferableCopy(data)
-  try {
-    pooled.worker.postMessage({ id, op: "compress", data: transferable, encoding, level }, [transferable.buffer as ArrayBuffer])
-  } catch (err) {
-    pending.delete(id)
-    throw err
-  }
-  return promise
+const stats = { pendingJobs: 0, pendingBytes: 0, rejected: 0, completed: 0, totalWaitMs: 0 }
+
+export function compressionWorkerStats() {
+  return { ...stats }
 }
 
-export async function workerDecompress(data: Uint8Array, encoding: "gzip" | "deflate" | "zstd", maxOutputBytes?: number): Promise<Uint8Array> {
+async function submit(
+  op: "compress" | "decompress",
+  data: Uint8Array,
+  encoding: "gzip" | "deflate" | "zstd",
+  level?: number,
+  maxOutputBytes?: number
+): Promise<Uint8Array> {
+  const bytes = data.byteLength
+  if (stats.pendingJobs >= (cfg.maxPendingJobs ?? 256) || stats.pendingBytes + bytes > (cfg.maxPendingBytes ?? 64 * 1024 * 1024)) {
+    stats.rejected++
+    throw new MessagingError(ErrorCode.RATE_LIMITED, { message: "Compression queue is full", retryable: true, retryAfterMs: 10 })
+  }
   const pooled = pickWorker()
   if (!pooled) throw new Error("Compression worker pool not initialized; call configureCompressionWorker first")
   const id = ++jobCounter
   const pending = pendingByWorker.get(pooled.worker)!
   const { promise, resolve, reject } = Promise.withResolvers<Uint8Array>()
+  const started = performance.now()
+  stats.pendingJobs++
+  stats.pendingBytes += bytes
   pending.set(id, { resolve, reject })
-  const transferable = transferableCopy(data)
   try {
-    pooled.worker.postMessage({ id, op: "decompress", data: transferable, encoding, maxOutputBytes }, [transferable.buffer as ArrayBuffer])
-  } catch (err) {
+    const transferable = transferableCopy(data)
+    pooled.worker.ref()
+    pooled.worker.postMessage({ id, op, data: transferable, encoding, level, maxOutputBytes }, [transferable.buffer as ArrayBuffer])
+    return await promise
+  } finally {
     pending.delete(id)
-    throw err
+    if (!pending.size) pooled.worker.unref()
+    stats.pendingJobs--
+    stats.pendingBytes -= bytes
+    stats.completed++
+    stats.totalWaitMs += performance.now() - started
   }
-  return promise
+}
+
+export function workerCompress(data: Uint8Array, encoding: "gzip" | "deflate" | "zstd", level?: number): Promise<Uint8Array> {
+  return submit("compress", data, encoding, level)
+}
+export function workerDecompress(data: Uint8Array, encoding: "gzip" | "deflate" | "zstd", maxOutputBytes?: number): Promise<Uint8Array> {
+  return submit("decompress", data, encoding, undefined, maxOutputBytes)
 }
 
 export async function shutdownCompressionWorker(): Promise<void> {
@@ -183,5 +205,4 @@ export async function shutdownCompressionWorker(): Promise<void> {
       await entry.worker.terminate()
     } catch {}
   }
-  pendingByWorker.clear()
 }

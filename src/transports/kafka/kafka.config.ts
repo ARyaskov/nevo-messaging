@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises"
 import { Transport } from "@nestjs/microservices"
-import { NevoKafkaClient } from "./nevo-kafka.client"
+import { NevoKafkaClient, type KafkaBatchLimits } from "./nevo-kafka.client"
 import {
   DEFAULT_BROADCAST_TOPIC,
   DEFAULT_DISCOVERY_TOPIC,
@@ -50,6 +50,7 @@ export interface KafkaClientFactoryOptions {
   security?: SecurityOptions
   tracing?: TracingOptions
   timeoutMs?: number
+  batch?: KafkaBatchLimits
   dlq?: DlqRouter | { enabled?: boolean }
   discovery?: {
     enabled?: boolean
@@ -317,6 +318,7 @@ export const createNevoKafkaClient = (serviceNames: string[], options: KafkaClie
 
       return new NevoKafkaClient(kafkaClient, serviceNames, {
         timeoutMs: mergedOptions.timeoutMs,
+        batch: mergedOptions.batch,
         debug: mergedOptions.debug,
         serviceName: mergedOptions.serviceName || mergedOptions.clientIdPrefix,
         instanceId: mergedOptions.instanceId,

@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 const nodeRequire = createRequire(__filename)
 import type { CompressionOptions } from "./types"
-import { PayloadTooLargeError } from "./errors"
+import { MessagingError, PayloadTooLargeError } from "./errors"
 
 type Algorithm = "gzip" | "deflate" | "zstd"
 export type CompressionEncoding = Algorithm | "identity"
@@ -92,7 +92,9 @@ export async function maybeCompressAsync(
       const data = await workerCompress(buf, algo, opts.level)
       return { data, encoding: algo }
     }
-  } catch {}
+  } catch (error) {
+    if (error instanceof MessagingError) throw error
+  }
   if (opts.algorithm === "zstd" && tryLoadZstd()) {
     const data = await zstdAsync!.compress(buf, { params: { 100: opts.level } })
     return { data, encoding: "zstd" }
@@ -223,6 +225,7 @@ async function tryWorkerDecompress(buf: Uint8Array, encoding: "gzip" | "deflate"
     return capCheck(await mod.workerDecompress(buf, encoding, maxOutputBytes), maxOutputBytes)
   } catch (err) {
     if (isBufferTooLarge(err)) throw translateDecompressError(err, maxOutputBytes)
+    if (err instanceof MessagingError) throw err
     return null
   }
 }

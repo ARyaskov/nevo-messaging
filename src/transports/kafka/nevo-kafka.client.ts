@@ -7,6 +7,7 @@ import type { Consumer, EachMessagePayload, Producer, Kafka as KafkaType } from 
 import {
   MessagingError,
   TimeoutError,
+  PayloadTooLargeError,
   ErrorCode,
   DEFAULT_BROADCAST_TOPIC,
   DEFAULT_DISCOVERY_TOPIC,
@@ -34,11 +35,35 @@ import { getKafkaModule } from "../optional-deps"
 
 // Cap on concurrent async encode+compress operations during a batch emit.
 const BATCH_ENCODE_CONCURRENCY = 16
+const DEFAULT_BATCH_MAX_MESSAGES = 500
+const DEFAULT_BATCH_MAX_BYTES = 8 * 1024 * 1024
+
+export interface KafkaBatchLimits {
+  /** Maximum records in one sendBatch request. Default 500. */
+  maxMessages?: number
+  /** Maximum total bytes of the encoded keys, values and headers. Default 8 MiB. */
+  maxBytes?: number
+}
+
+interface KafkaBatchItem {
+  serviceName: string
+  method: string
+  params: unknown
+  partitionKey?: string
+  opts?: { version?: string; idempotencyKey?: string; headers?: Record<string, string> }
+}
+
+interface KafkaBatchMessage {
+  key: string
+  value: Buffer
+  headers?: Record<string, string>
+}
 
 export interface NevoKafkaClientOptions extends TransportClientOptions {
   timeoutMs?: number
   brokers?: string[]
   stickyRouter?: boolean
+  batch?: KafkaBatchLimits
   dlq?: DlqRouter | { enabled?: boolean }
 }
 
@@ -78,6 +103,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
   private readonly logger: NevoLogger
   private readonly codec: Codec
   private readonly maxPayloadBytes: number
+  private readonly batchLimits: Required<KafkaBatchLimits>
   private readonly discoveryRegistry = new DiscoveryRegistry()
   private readonly discoveryEnabled: boolean
   private readonly discoveryHeartbeatIntervalMs: number
@@ -108,6 +134,13 @@ export class NevoKafkaClient implements OnModuleDestroy {
     this.logger = this.runtime.logger
     this.codec = this.runtime.codec
     this.maxPayloadBytes = this.runtime.maxPayloadBytes
+    this.batchLimits = {
+      maxMessages: options?.batch?.maxMessages ?? DEFAULT_BATCH_MAX_MESSAGES,
+      maxBytes: options?.batch?.maxBytes ?? DEFAULT_BATCH_MAX_BYTES
+    }
+    for (const [name, limit] of Object.entries(this.batchLimits)) {
+      if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError(`Kafka batch.${name} must be a positive safe integer`)
+    }
     this.brokers = options?.brokers && options.brokers.length > 0 ? options.brokers : ["127.0.0.1:9092"]
     // Opt-in: announcements go to a shared, unauthenticated topic.
     this.discoveryEnabled = options?.discovery?.enabled === true
@@ -255,53 +288,61 @@ export class NevoKafkaClient implements OnModuleDestroy {
     return this.batchProducerPromise
   }
 
-  async emitBatch(
-    items: Array<{
-      serviceName: string
-      method: string
-      params: unknown
-      opts?: { version?: string; idempotencyKey?: string; headers?: Record<string, string> }
-    }>
-  ): Promise<void> {
+  /**
+   * Publish records in bounded requests, preserving input order within each
+   * topic and partition. A failure can leave earlier requests published.
+   */
+  async emitBatch(items: readonly KafkaBatchItem[]): Promise<void> {
     if (items.length === 0) return
+    await this.runtime.shutdown.trackInflight(() => this.sendBatchWindows(items))
+  }
+
+  private async sendBatchWindows(items: readonly KafkaBatchItem[]): Promise<void> {
     const producer = await this.ensureBatchProducer()
-    const byTopic = new Map<string, Array<{ key: string; value: Buffer; headers?: Record<string, string> }>>()
-    if (this.runtime.compression.async && this.runtime.compression.enabled) {
-      // Encode under a concurrency cap, then group in input order to keep per-topic order deterministic.
-      const encoded = await mapLimit(items, BATCH_ENCODE_CONCURRENCY, async (item) => {
-        const normalized = this.ensureServiceRegistered(item.serviceName)
-        const topic = `${normalized}-events`
-        const { key, value, encoding } = (await this.encodeRequest(item.method, item.params, "emit", item.opts)) as {
-          key: string
-          value: Uint8Array
-          encoding: string
-        }
-        return { topic, key, value: Buffer.from(value), headers: this.toKafkaHeaders(encoding) }
+    const { maxMessages, maxBytes } = this.batchLimits
+    const byTopic = new Map<string, KafkaBatchMessage[]>()
+    let bytes = 0
+    let count = 0
+
+    const flush = async () => {
+      await producer.sendBatch({
+        topicMessages: Array.from(byTopic, ([topic, messages]) => ({ topic, messages })),
+        acks: -1
       })
-      for (const e of encoded) {
-        let arr = byTopic.get(e.topic)
-        if (!arr) {
-          arr = []
-          byTopic.set(e.topic, arr)
-        }
-        arr.push({ key: e.key, value: e.value, headers: e.headers })
+      byTopic.clear()
+      bytes = 0
+      count = 0
+    }
+    const append = async (item: KafkaBatchItem, topic: string, enc: KafkaEncodedRequest) => {
+      const key = item.partitionKey ?? enc.key
+      const headers = this.toKafkaHeaders(enc.encoding)
+      let messageBytes = Buffer.byteLength(key) + enc.value.byteLength
+      for (const [name, value] of Object.entries(headers ?? {})) messageBytes += Buffer.byteLength(name) + Buffer.byteLength(value)
+      if (messageBytes > maxBytes) throw new PayloadTooLargeError(messageBytes, maxBytes)
+      if (count > 0 && bytes + messageBytes > maxBytes) await flush()
+      let messages = byTopic.get(topic)
+      if (!messages) byTopic.set(topic, (messages = []))
+      messages.push({ key, value: Buffer.from(enc.value), headers })
+      bytes += messageBytes
+      if (++count === maxMessages) await flush()
+    }
+    const topicFor = (item: KafkaBatchItem) => `${this.ensureServiceRegistered(item.serviceName)}-events`
+
+    if (this.runtime.compression.enabled && this.runtime.compression.async) {
+      const windowSize = Math.min(maxMessages, BATCH_ENCODE_CONCURRENCY)
+      for (let offset = 0; offset < items.length; offset += windowSize) {
+        const window = items.slice(offset, offset + windowSize)
+        const encoded = await mapLimit(window, windowSize, async (item) => ({
+          item,
+          topic: topicFor(item),
+          request: await this.encodeRequestAsync(item.method, item.params, "emit", item.opts)
+        }))
+        for (const { item, topic, request } of encoded) await append(item, topic, request)
       }
     } else {
-      for (const item of items) {
-        const normalized = this.ensureServiceRegistered(item.serviceName)
-        const topic = `${normalized}-events`
-        const enc = this.encodeRequestSync(item.method, item.params, "emit", item.opts)
-        let arr = byTopic.get(topic)
-        if (!arr) {
-          arr = []
-          byTopic.set(topic, arr)
-        }
-        arr.push({ key: enc.key, value: Buffer.from(enc.value), headers: this.toKafkaHeaders(enc.encoding) })
-      }
+      for (const item of items) await append(item, topicFor(item), this.encodeRequestSync(item.method, item.params, "emit", item.opts))
     }
-    const topicMessages: { topic: string; messages: { key: string; value: Buffer; headers?: Record<string, string> }[] }[] = []
-    for (const [topic, messages] of byTopic.entries()) topicMessages.push({ topic, messages })
-    await producer.sendBatch({ topicMessages, acks: -1 })
+    if (count > 0) await flush()
   }
 
   getAvailableServices(): string[] {
@@ -616,6 +657,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
   async close(timeoutMs = 30_000): Promise<void> {
     if (this.discoveryTimer) clearInterval(this.discoveryTimer)
     this.discoveryRegistry.stopBackgroundPrune()
+    await this.runtime.close(timeoutMs)
     if (this.discoveryConsumer) {
       try {
         await this.discoveryConsumer.disconnect()
@@ -643,7 +685,6 @@ export class NevoKafkaClient implements OnModuleDestroy {
       } catch {}
     }
     this.subscriptionConsumers.clear()
-    await this.runtime.close(timeoutMs)
     try {
       await this.kafkaClient.close()
     } catch {}

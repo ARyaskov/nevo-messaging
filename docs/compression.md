@@ -105,3 +105,10 @@ Transport hot paths use the async helpers whenever compression/decompression is 
 | Latency-critical RPC | `identity` |
 | Large analytics payloads | `zstd` level 6 + worker pool |
 | Cross-WAN replication | `zstd` level 9 + worker pool |
+
+Worker admission is bounded before the input copy. The defaults are 256 jobs
+and 64 MiB of pending input across the pool. Configure `maxPendingJobs` and
+`maxPendingBytes` through `configureCompressionWorker`. Overload returns
+`RATE_LIMITED` with a retry hint instead of bypassing the limit via inline work.
+`compressionWorkerStats()` reports outstanding jobs and bytes, rejected jobs,
+completed jobs and cumulative time from submission to settlement in milliseconds.

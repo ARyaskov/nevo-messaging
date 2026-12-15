@@ -104,6 +104,12 @@ createNevoKafkaClient(["USER"], {
 
 See [dlq.md](./dlq.md) for sink and store options.
 
+## Batch publication
+
+`emitBatch()` uses sequential producer requests. The client options `batch.maxMessages` and `batch.maxBytes` default to 500 records and 8 MiB per request. The byte limit covers the encoded keys, values and headers. Kafka framing and topic overhead are separate, so keep this limit below the broker's request limit.
+
+Each record may set `partitionKey` to preserve its ordering with other publications on that key. The client retains an encoded window of up to 16 records for asynchronous compression. An oversized record or later producer error rejects the call and can leave earlier requests published. Supply stable per-record idempotency keys if the application retries a batch.
+
 ## Authentication
 
 ```ts
