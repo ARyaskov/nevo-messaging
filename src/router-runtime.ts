@@ -23,8 +23,8 @@ import { AuditLog } from "./common/audit-log"
 import { ReplayGuard } from "./common/replay-protection"
 import { getSchemaFor, toValidator, validateResult } from "./common/schema"
 import { parseMethod, isVersionCompatible, DEFAULT_METHOD_VERSION } from "./common/version"
-import { getDefaultMetrics, methodLabel } from "./common/metrics"
-import { getDefaultTracer, runWithSpan, SpanLike } from "./common/tracing"
+import { resolveMetrics, methodLabel, prepareLabels } from "./common/metrics"
+import { resolveTracer, runWithSpan, SpanLike } from "./common/tracing"
 import { DlqRouter } from "./common/dlq"
 import { RateLimiter, resolveRateLimiter, RateLimiterOptions } from "./common/rate-limit"
 import { NEVO_CONTRACT_METHOD, CONTRACT_PROTOCOL_VERSION, describeMethod, ContractMethodDescriptor } from "./common/contract"
@@ -176,7 +176,7 @@ export class RouterRuntime {
   private readonly extract: MessageExtractor
   private readonly debugEnabled: boolean
   private readonly defaultVersion: string
-  private readonly tracer: ReturnType<typeof getDefaultTracer> | null
+  private readonly tracer: ReturnType<typeof resolveTracer> | null
   private readonly rateLimiter: RateLimiter
   private readonly ownsRateLimiter: boolean
   private readonly ownedLimiters: RateLimiter[] = []
@@ -200,7 +200,7 @@ export class RouterRuntime {
     this.logger = options.logger ?? getDefaultLogger().child({ component: "signal-router", service: this.serviceName })
     this.debugEnabled = (classMeta.routerMeta.debug ?? !IS_PROD) && (this.logger.isLevelEnabled?.("debug") ?? true)
     this.defaultVersion = options.defaultVersion || DEFAULT_METHOD_VERSION
-    this.tracer = options.tracing?.enabled !== false ? getDefaultTracer() : null
+    this.tracer = resolveTracer(options.tracing)
     this.maxPayloadBytes = options.security?.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES
     this.dlq = options.dlq instanceof DlqRouter ? options.dlq : new DlqRouter({ enabled: (options.dlq as any)?.enabled === true })
     this.rateLimiter = options.rateLimit !== undefined ? resolveRateLimiter(options.rateLimit) : new RateLimiter()
@@ -263,11 +263,18 @@ export class RouterRuntime {
       })
     } catch {}
 
+    const prepared = new Map<string, { ok: Record<string, string>; error: Record<string, string> }>()
+    const metrics = resolveMetrics(options.metrics)
+    for (const name of [...knownMethodNames, "<unknown>"]) {
+      const labels = { service: this.serviceName, method: name }
+      prepared.set(name, { ok: prepareLabels({ ...labels, status: "ok" }), error: prepareLabels({ ...labels, status: "error" }) })
+    }
     this.pipelineCfg = {
       serviceName: this.serviceName,
       topic: this.eventPattern,
       logger: this.logger,
-      metrics: getDefaultMetrics(),
+      metrics,
+      prepared,
       devtoolsBus,
       auditLog: options.auditLog,
       replayGuard,

@@ -30,15 +30,19 @@ class NoopSpan implements SpanLike {
   setStatus() {}
 }
 
+const noSpan = new NoopSpan()
 class FallbackTracer implements NevoTracer {
   private readonly serviceName: string
+  get active() {
+    return this.injectTraceparent
+  }
   private readonly injectTraceparent: boolean
   constructor(opts: TracingOptions) {
     this.serviceName = opts.serviceName || "nevo"
     this.injectTraceparent = opts.enabled === true
   }
   startSpan(): SpanLike {
-    return new NoopSpan()
+    return noSpan
   }
   extract(meta?: MessageMeta) {
     return meta?.trace
@@ -56,7 +60,7 @@ class FallbackTracer implements NevoTracer {
     _parentMeta: MessageMeta | undefined,
     fn: (span: SpanLike) => Promise<T>
   ): Promise<T> {
-    return fn(new NoopSpan())
+    return fn(noSpan)
   }
 }
 
@@ -151,6 +155,11 @@ export async function runWithSpan<T>(
   }
 }
 
+export function resolveTracer(options?: TracingOptions): NevoTracer | null {
+  if (options?.enabled === false) return null
+  const tracer = options?.tracer ?? (options?.enabled ? createTracer(options) : getDefaultTracer())
+  return tracer instanceof FallbackTracer && !tracer.active ? null : tracer
+}
 let defaultTracer: NevoTracer | null = null
 
 export function createTracer(opts?: TracingOptions): NevoTracer {

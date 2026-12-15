@@ -17,8 +17,8 @@ import {
   type CompressionEncoding
 } from "./compression"
 import { DEFAULT_MAX_PAYLOAD_BYTES, enforcePayloadLimit } from "./payload-limit"
-import { getDefaultTracer, NevoTracer } from "./tracing"
-import { getDefaultMetrics, NEVO_METRIC_NAMES, MetricsRegistry, methodLabel } from "./metrics"
+import { createTracer, resolveTracer, NevoTracer } from "./tracing"
+import { resolveMetrics, metricsEnabled, prepareLabels, NEVO_METRIC_NAMES, MetricsRegistry, methodLabel } from "./metrics"
 import { GracefulShutdown } from "./graceful-shutdown"
 import { LruIdempotencyCache, clientIdempotencyKey, payloadFingerprint } from "./idempotency"
 import { idempotencyEnvelope, type IdempotencyEnvelope } from "./idempotency-store"
@@ -124,6 +124,8 @@ export class ClientRuntime {
   readonly circuitBreaker: CircuitBreakerRegistry
   readonly retryOptions: ResolvedRetryOptions
   readonly compression: ResolvedCompressionOptions
+  private readonly traceEnabled: boolean
+  private readonly labelCache = new Map<string, Record<string, string>>()
   readonly tracer: NevoTracer
   readonly metrics: MetricsRegistry
   readonly shutdown = new GracefulShutdown()
@@ -152,7 +154,8 @@ export class ClientRuntime {
       typeof opts.codec === "string"
         ? getCodec(opts.codec)
         : ((opts.codec as Codec | undefined) ?? (runtime.fallbackCodec ? runtime.fallbackCodec() : getDefaultCodec()))
-    this.circuitBreaker = new CircuitBreakerRegistry(opts.circuitBreaker)
+    this.devtoolsBus = opts.devtools === false ? null : opts.devtools instanceof Object ? (opts.devtools as DevToolsBus) : getDevToolsBus()
+    this.circuitBreaker = new CircuitBreakerRegistry(opts.circuitBreaker, { registry: opts.devtoolsRegistry, bus: this.devtoolsBus ?? undefined })
     this.retryOptions = resolveRetryOptions(opts.retry)
     const compression = resolveCompressionOptions(opts.compression)
     if (compression.enabled && runtime.compressionCapable === false) {
@@ -164,12 +167,13 @@ export class ClientRuntime {
     }
 
     this.compression = compression
-    this.tracer = getDefaultTracer()
-    this.metrics = getDefaultMetrics()
+    const tracer = resolveTracer(opts.tracing)
+    this.traceEnabled = !!tracer
+    this.tracer = tracer ?? createTracer({ enabled: false })
+    this.metrics = resolveMetrics(opts.metrics)
     this.maxPayloadBytes = opts.security?.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES
     this.idempotencyMode = opts.idempotencyMode ?? "auto"
     this.idempotencyCache = new LruIdempotencyCache<IdempotencyEnvelope<unknown>>(opts.idempotency)
-    this.devtoolsBus = opts.devtools === false ? null : opts.devtools instanceof Object ? (opts.devtools as DevToolsBus) : getDevToolsBus()
     this.defaultVersion = (opts.defaultVersion as string | undefined) || DEFAULT_METHOD_VERSION
     this.metaStaticPart = Object.freeze({
       service: this.serviceName,
@@ -271,11 +275,20 @@ export class ClientRuntime {
   }
 
   private metricLabels(serviceName: string, method: string): Record<string, string> {
-    return { transport: this.transport, service: serviceName, method: methodLabel(method), role: "client" }
+    const name = methodLabel(method)
+    const key = serviceName.length + ":" + serviceName + name
+    let labels = this.labelCache.get(key)
+    if (!labels) {
+      labels = prepareLabels({ transport: this.transport, service: serviceName, method: name, role: "client" })
+      if (this.labelCache.size < 1024) this.labelCache.set(key, labels)
+    }
+    return labels
   }
 
   async query<T>(spec: ClientQuerySpec): Promise<T> {
     const { serviceName, method, params, opts, send, mapError } = spec
+    const labels = metricsEnabled(this.metrics) ? this.metricLabels(serviceName, method) : undefined
+    if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientCalls, labels)
     const mode = opts?.idempotencyMode ?? this.idempotencyMode
     const supplied = mode === "off" ? undefined : opts?.idempotencyKey
     const cacheKey =
@@ -304,12 +317,14 @@ export class ClientRuntime {
         async (attempt, signal) => {
           const startMs = Date.now()
           let request: EncodedRequest | undefined
-          const span = this.tracer.startSpan(`nevo.client.query ${serviceName}.${method}`, {
-            "nevo.method": method,
-            "nevo.service": serviceName,
-            "nevo.codec": this.codec.name,
-            "nevo.attempt": attempt
-          })
+          const span = this.traceEnabled
+            ? this.tracer.startSpan(`nevo.client.query ${serviceName}.${method}`, {
+                "nevo.method": method,
+                "nevo.service": serviceName,
+                "nevo.codec": this.codec.name,
+                "nevo.attempt": attempt
+              })
+            : null
           try {
             if (signal?.aborted) {
               throw new MessagingError(ErrorCode.CANCELLED, { message: `Request to ${serviceName}.${method} was aborted before dispatch` })
@@ -321,7 +336,7 @@ export class ClientRuntime {
             })
             const envelope = await send(request, attempt, signal)
             const value = this.unwrap<T>(envelope, serviceName)
-            span.setStatus({ code: 1 })
+            span?.setStatus({ code: 1 })
             publishClientEvent(this.devtoolsBus, {
               service: serviceName,
               method,
@@ -335,8 +350,8 @@ export class ClientRuntime {
             return value
           } catch (raw) {
             const err = mapError ? mapError(raw) : raw
-            span.recordException(err)
-            span.setStatus({ code: 2, message: (err as Error)?.message })
+            span?.recordException(err)
+            span?.setStatus({ code: 2, message: (err as Error)?.message })
             publishClientEvent(this.devtoolsBus, {
               service: serviceName,
               method,
@@ -353,9 +368,12 @@ export class ClientRuntime {
             })
             throw err
           } finally {
-            span.end()
-            this.metrics.incCounter(NEVO_METRIC_NAMES.requestsTotal, this.metricLabels(serviceName, method))
-            if (attempt > 1) {
+            span?.end()
+            if (labels) {
+              this.metrics.incCounter(NEVO_METRIC_NAMES.requestsTotal, labels)
+              this.metrics.incCounter(NEVO_METRIC_NAMES.clientAttempts, labels)
+            }
+            if (labels && attempt > 1) {
               this.metrics.incCounter(NEVO_METRIC_NAMES.retries, {
                 transport: this.transport,
                 service: serviceName,
@@ -375,6 +393,8 @@ export class ClientRuntime {
 
   async emit(spec: ClientEmitSpec): Promise<void> {
     const { serviceName, method, params, opts, send, mapError } = spec
+    const labels = metricsEnabled(this.metrics) ? this.metricLabels(serviceName, method) : undefined
+    if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientCalls, labels)
     const mode = opts?.idempotencyMode ?? this.idempotencyMode
     const idemKey = mode === "off" ? undefined : (opts?.idempotencyKey ?? (mode === "auto" ? uuidv7() : undefined))
     // A retried one-way emit can double-execute non-idempotent effects: a
@@ -391,6 +411,7 @@ export class ClientRuntime {
             if (signal?.aborted) {
               throw new MessagingError(ErrorCode.CANCELLED, { message: `Emit to ${serviceName}.${method} was aborted before dispatch` })
             }
+            if (labels) this.metrics.incCounter(NEVO_METRIC_NAMES.clientAttempts, labels)
             const request = await this.encode(method, params, spec.type ?? "emit", { ...opts, idempotencyKey: idemKey })
             await send(request, attempt, signal)
           } catch (raw) {

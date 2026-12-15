@@ -125,7 +125,8 @@ export function createLogger(opts: NevoLoggerOptions = {}): NevoLogger {
     name: opts.name || "nevo",
     base: opts.base,
     redact: opts.redact ?? pinoRedactPaths(),
-    pretty: opts.pretty ?? !isProduction()
+    // Test workers must finish without waiting for a second logging worker.
+    pretty: opts.pretty ?? (!isProduction() && !process.env["NODE_TEST_CONTEXT"])
   })
   return pinoLogger || new ConsoleLogger(opts)
 }

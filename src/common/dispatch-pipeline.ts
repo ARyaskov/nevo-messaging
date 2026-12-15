@@ -11,7 +11,7 @@ import { TwoTierIdempotency } from "./idempotency-runtime"
 import { payloadFingerprint, serverIdempotencyKey } from "./idempotency"
 import { DlqRouter } from "./dlq"
 import { AuditLog } from "./audit-log"
-import { NEVO_METRIC_NAMES, type MetricsRegistry } from "./metrics"
+import { NEVO_METRIC_NAMES, metricsEnabled, type MetricsRegistry } from "./metrics"
 import { DevToolsBus } from "./devtools"
 import type { NevoLogger } from "./logger"
 
@@ -28,6 +28,7 @@ export interface DispatchPipelineConfig {
   topic: string
   logger: NevoLogger
   metrics: MetricsRegistry
+  prepared?: ReadonlyMap<string, Record<"ok" | "error", Record<string, string>>>
   devtoolsBus: DevToolsBus | null
   auditLog?: AuditLog
   replayGuard: ReplayGuard
@@ -297,10 +298,14 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
     const durationMs = Date.now() - req.startMs
     const settled = finalResponse ?? response
     const success = settled?.params?.result !== "error"
-    const labels = { service: cfg.serviceName, method: cfg.methodLabelFor(method), status: success ? "ok" : "error" }
-    cfg.metrics.incCounter(NEVO_METRIC_NAMES.requestsTotal, labels)
-    if (!success) cfg.metrics.incCounter(NEVO_METRIC_NAMES.requestErrors, labels)
-    cfg.metrics.observeHistogram(NEVO_METRIC_NAMES.requestDuration, labels, durationMs / 1000)
+    if (metricsEnabled(cfg.metrics)) {
+      const key = cfg.methodLabelFor(method)
+      const status = success ? "ok" : "error"
+      const labels = cfg.prepared?.get(key)?.[status] ?? { service: cfg.serviceName, method: key, status }
+      cfg.metrics.incCounter(NEVO_METRIC_NAMES.requestsTotal, labels)
+      if (!success) cfg.metrics.incCounter(NEVO_METRIC_NAMES.requestErrors, labels)
+      cfg.metrics.observeHistogram(NEVO_METRIC_NAMES.requestDuration, labels, durationMs / 1000)
+    }
     if (cfg.devtoolsBus) {
       try {
         const errDetails = settled?.params?.error

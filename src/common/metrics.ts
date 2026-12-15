@@ -61,7 +61,15 @@ function escapeLabelValue(value: string): string {
 }
 
 // Rendered escaped-and-quoted label portion; doubles as the series dedup key and the exact `expose()` text.
+const preparedLabels = new WeakMap<object, string>()
+export function prepareLabels(labels: Record<string, string>): Record<string, string> {
+  Object.freeze(labels)
+  preparedLabels.set(labels, labelsKey(labels))
+  return labels
+}
 function labelsKey(labels: Record<string, string>): string {
+  const prepared = preparedLabels.get(labels)
+  if (prepared !== undefined) return prepared
   const keys = Object.keys(labels).sort()
   return keys.map((k) => `${k}="${escapeLabelValue(labels[k])}"`).join(",")
 }
@@ -211,6 +219,15 @@ export class InMemoryMetrics implements MetricsRegistry {
   }
 }
 
+const disabledMetrics = new InMemoryMetrics({ enabled: false })
+export function resolveMetrics(options?: MetricsOptions): MetricsRegistry {
+  if (options?.enabled === false) return disabledMetrics
+  return options?.registry ?? (options?.buckets || options?.maxSeriesPerMetric !== undefined ? new InMemoryMetrics(options) : getDefaultMetrics())
+}
+export function metricsEnabled(registry: MetricsRegistry) {
+  return registry !== disabledMetrics && (!(registry instanceof InMemoryMetrics) || registry.isEnabled())
+}
+
 let defaultMetrics: MetricsRegistry | null = null
 export function getDefaultMetrics(): MetricsRegistry {
   if (!defaultMetrics) defaultMetrics = new InMemoryMetrics()
@@ -221,6 +238,8 @@ export function setDefaultMetrics(metrics: MetricsRegistry): void {
 }
 
 export const NEVO_METRIC_NAMES = {
+  clientCalls: "nevo_messaging_client_calls_total",
+  clientAttempts: "nevo_messaging_client_attempts_total",
   requestsTotal: "nevo_messaging_requests_total",
   requestErrors: "nevo_messaging_request_errors_total",
   requestDuration: "nevo_messaging_request_duration_seconds",

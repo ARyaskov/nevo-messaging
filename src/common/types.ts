@@ -196,6 +196,7 @@ export interface KafkaSaslOptions {
 }
 
 export interface MetricsOptions {
+  registry?: import("./metrics").MetricsRegistry
   enabled?: boolean
   /**
    * Hard cap on the number of distinct label-sets retained per metric. Once a
@@ -213,6 +214,7 @@ export interface MetricsOptions {
 }
 
 export interface TracingOptions {
+  tracer?: import("./tracing").NevoTracer
   enabled?: boolean
   serviceName?: string
 }
@@ -236,6 +238,7 @@ export interface TransportClientOptions {
   metrics?: MetricsOptions
   tracing?: TracingOptions
   rateLimit?: import("./rate-limit").RateLimiterOptions | import("./rate-limit").RateLimiter
+  devtoolsRegistry?: import("./devtools-registry").DevToolsRegistry
   devtools?: import("./devtools").DevToolsBus | boolean
   discovery?: {
     enabled?: boolean

@@ -23,8 +23,8 @@ import { TwoTierIdempotency } from "./idempotency-runtime"
 import { ReplayGuard } from "./replay-protection"
 import { getSchemaFor, toValidator, validateResult } from "./schema"
 import { isVersionCompatible, parseMethod, DEFAULT_METHOD_VERSION } from "./version"
-import { getDefaultMetrics, methodLabel } from "./metrics"
-import { getDefaultTracer, NevoTracer, runWithSpan, SpanLike } from "./tracing"
+import { resolveMetrics, methodLabel, type MetricsRegistry } from "./metrics"
+import { resolveTracer, NevoTracer, runWithSpan, SpanLike } from "./tracing"
 import { DlqRouter } from "./dlq"
 import { RateLimiter, resolveRateLimiter, RateLimiterOptions } from "./rate-limit"
 import { NEVO_CONTRACT_METHOD, buildContract, ServiceContract } from "./contract"
@@ -66,6 +66,7 @@ export abstract class BaseMessageController {
   private readonly idem: TwoTierIdempotency<MessageResponse>
   protected readonly replayGuard: ReplayGuard
   protected readonly dlq: DlqRouter
+  protected readonly metrics: MetricsRegistry
   protected readonly tracer: NevoTracer | null
   protected readonly defaultVersion: string
   protected readonly rateLimiter: RateLimiter
@@ -130,7 +131,8 @@ export abstract class BaseMessageController {
       windowMs: options?.security?.replayWindowMs
     })
     this.dlq = options?.dlq ?? new DlqRouter({ enabled: false })
-    this.tracer = options?.tracing?.enabled === false ? null : getDefaultTracer()
+    this.tracer = resolveTracer(options?.tracing)
+    this.metrics = resolveMetrics(options?.metrics)
     this.defaultVersion = options?.defaultVersion || DEFAULT_METHOD_VERSION
     this.rateLimiter = options?.rateLimit !== undefined ? resolveRateLimiter(options.rateLimit) : new RateLimiter()
     this.ownsRateLimiter = !(options?.rateLimit instanceof RateLimiter)
@@ -280,7 +282,7 @@ export abstract class BaseMessageController {
         serviceName: this.serviceName,
         topic: this.serviceName,
         logger: this.logger,
-        metrics: getDefaultMetrics(),
+        metrics: this.metrics,
         devtoolsBus: this.devtoolsBus,
         auditLog: this.auditLog,
         replayGuard: this.replayGuard,
