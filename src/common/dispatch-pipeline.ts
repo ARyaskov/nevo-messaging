@@ -33,6 +33,7 @@ export interface DispatchPipelineConfig {
   replayGuard: ReplayGuard
   rateLimiter: RateLimiter
   idem: TwoTierIdempotency<MessageResponse>
+  deduplicate?: (method: ParsedMethod) => boolean
   dlq: DlqRouter
   accessControl?: AccessControlConfig
   before?: BeforeHook
@@ -191,7 +192,7 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
       }
     }
 
-    const suppliedIdemKey = meta?.idempotencyKey
+    const suppliedIdemKey = meta?.idempotencyKey && cfg.idem.isEnabled() && cfg.deduplicate?.(parsed) !== false ? meta.idempotencyKey : undefined
     // Only a caller-supplied key leases the dedup runtime: an envelope uuid is
     // unique per send, so keying on it paid a leader lease + commit on every
     // request with no dedup benefit (retries mint fresh uuids).
@@ -199,7 +200,7 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
       ? serverIdempotencyKey({ callerService, targetService: cfg.serviceName, tenantId: meta?.tenantId, method, suppliedKey: suppliedIdemKey })
       : undefined
     idemFingerprint = suppliedIdemKey ? payloadFingerprint(params) : undefined
-    if (idemKey && cfg.idem.isEnabled()) {
+    if (idemKey) {
       const began = await cfg.idem.begin(idemKey, idemFingerprint)
       if (began.status === "conflict") {
         response = shapeDispatchError(

@@ -10,6 +10,7 @@ export type ServiceContractShape = Record<string, ContractMethod>
 /** Per-call options understood by every transport client's `query`. */
 export interface TypedQueryOptions {
   version?: string
+  idempotencyMode?: import("./common/idempotency-mode").IdempotencyMode
   idempotencyKey?: string
   headers?: Record<string, string>
   timeoutMs?: number
@@ -27,6 +28,7 @@ export interface TypedQueryOptions {
 /** Per-call options understood by every transport client's `emit`. */
 export interface TypedEmitOptions {
   version?: string
+  idempotencyMode?: import("./common/idempotency-mode").IdempotencyMode
   idempotencyKey?: string
   headers?: Record<string, string>
   tenantId?: string

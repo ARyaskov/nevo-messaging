@@ -1,3 +1,4 @@
+import { serialize } from "node:v8"
 import { createHash } from "node:crypto"
 import type { IdempotencyOptions } from "./types"
 import { stringifyWithBigInt } from "./bigint.utils"
@@ -62,6 +63,7 @@ function detachBuffers(value: unknown, depth = 0): unknown {
 interface Node<T> {
   key: string
   value: T
+  weight: number
   expiresAt: number
   prev: Node<T> | null
   next: Node<T> | null
@@ -71,12 +73,16 @@ export class LruIdempotencyCache<T = unknown> {
   private readonly map = new Map<string, Node<T>>()
   private head: Node<T> | null = null
   private tail: Node<T> | null = null
+  private weight = 0
+  private readonly maxBytes: number
   private readonly maxEntries: number
   private readonly ttlMs: number
   private readonly enabled: boolean
 
   constructor(opts?: IdempotencyOptions) {
     this.enabled = opts?.enabled !== false
+    this.maxBytes = opts?.maxBytes ?? Infinity
+    if (!(this.maxBytes >= 0)) throw new RangeError("maxBytes must be non-negative")
     this.maxEntries = opts?.maxEntries ?? 10000
     this.ttlMs = opts?.ttlMs ?? 5 * 60_000
   }
@@ -116,8 +122,7 @@ export class LruIdempotencyCache<T = unknown> {
   private dropTail(): void {
     if (!this.tail) return
     const node = this.tail
-    this.detach(node)
-    this.map.delete(node.key)
+    this.delete(node.key)
   }
 
   has(key: string): boolean {
@@ -125,8 +130,7 @@ export class LruIdempotencyCache<T = unknown> {
     const node = this.map.get(key)
     if (!node) return false
     if (Date.now() > node.expiresAt) {
-      this.detach(node)
-      this.map.delete(key)
+      this.delete(key)
       return false
     }
     this.moveToHead(node)
@@ -138,8 +142,7 @@ export class LruIdempotencyCache<T = unknown> {
     const node = this.map.get(key)
     if (!node) return undefined
     if (Date.now() > node.expiresAt) {
-      this.detach(node)
-      this.map.delete(key)
+      this.delete(key)
       return undefined
     }
     this.moveToHead(node)
@@ -148,31 +151,50 @@ export class LruIdempotencyCache<T = unknown> {
 
   set(key: string, value: T): void {
     if (!this.enabled) return
+    let weight = 0
+    if (Number.isFinite(this.maxBytes)) {
+      try {
+        weight = Buffer.byteLength(key) + serialize(value).byteLength
+      } catch {
+        this.delete(key)
+        return
+      }
+      if (weight > this.maxBytes) {
+        this.delete(key)
+        return
+      }
+    }
     const detached = detachBuffers(value) as T
     const existing = this.map.get(key)
     const expiresAt = Date.now() + this.ttlMs
     if (existing) {
+      this.weight += weight - existing.weight
+      existing.weight = weight
       existing.value = detached
       existing.expiresAt = expiresAt
       this.moveToHead(existing)
+      while (this.tail && this.weight > this.maxBytes) this.dropTail()
       return
     }
-    const node: Node<T> = { key, value: detached, expiresAt, prev: null, next: null }
+    this.weight += weight
+    const node: Node<T> = { weight, key, value: detached, expiresAt, prev: null, next: null }
     this.map.set(key, node)
     this.appendHead(node)
-    if (this.map.size > this.maxEntries) this.dropTail()
+    while (this.tail && (this.map.size > this.maxEntries || this.weight > this.maxBytes)) this.dropTail()
   }
 
   /** Remove `key` entirely so a later {@link has}/{@link get} reports absent. Returns true when removed. */
   delete(key: string): boolean {
     const node = this.map.get(key)
     if (!node) return false
+    this.weight -= node.weight
     this.detach(node)
     this.map.delete(key)
     return true
   }
 
   clear(): void {
+    this.weight = 0
     this.map.clear()
     this.head = null
     this.tail = null

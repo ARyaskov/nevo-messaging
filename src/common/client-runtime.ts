@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { MessageMeta, MessageRequest, MessageType, TransportClientOptions } from "./types"
+import type { IdempotencyMode, MessageMeta, MessageRequest, MessageType, TransportClientOptions } from "./types"
 import { ErrorCode } from "./error-code"
 import { MessagingError } from "./errors"
 import { getDefaultLogger, NevoLogger } from "./logger"
@@ -30,6 +30,7 @@ import { resolveOutboundChainId } from "./chain-context"
 
 export interface ClientCallOptions {
   version?: string
+  idempotencyMode?: IdempotencyMode
   idempotencyKey?: string
   headers?: Record<string, string>
   tenantId?: string
@@ -127,6 +128,7 @@ export class ClientRuntime {
   readonly metrics: MetricsRegistry
   readonly shutdown = new GracefulShutdown()
   readonly maxPayloadBytes: number
+  private readonly idempotencyMode: IdempotencyMode
   readonly idempotencyCache: LruIdempotencyCache<IdempotencyEnvelope<unknown>>
   readonly devtoolsBus: DevToolsBus | null
   readonly timeoutMs: number
@@ -165,6 +167,7 @@ export class ClientRuntime {
     this.tracer = getDefaultTracer()
     this.metrics = getDefaultMetrics()
     this.maxPayloadBytes = opts.security?.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES
+    this.idempotencyMode = opts.idempotencyMode ?? "auto"
     this.idempotencyCache = new LruIdempotencyCache<IdempotencyEnvelope<unknown>>(opts.idempotency)
     this.devtoolsBus = opts.devtools === false ? null : opts.devtools instanceof Object ? (opts.devtools as DevToolsBus) : getDevToolsBus()
     this.defaultVersion = (opts.defaultVersion as string | undefined) || DEFAULT_METHOD_VERSION
@@ -273,17 +276,15 @@ export class ClientRuntime {
 
   async query<T>(spec: ClientQuerySpec): Promise<T> {
     const { serviceName, method, params, opts, send, mapError } = spec
-    const fingerprint = opts?.idempotencyKey ? payloadFingerprint(params) : undefined
-    // Client key is caller|target|tenant|versioned-method|key. It intentionally
-    // diverges from the 4-part serverIdempotencyKey: the server omits the
-    // target because its cfg.idem store is partitioned per target, while one
-    // ClientRuntime shares one cache across many targets.
-    const versioned = this.versionedMethod(method, opts)
-    const cacheKey = opts?.idempotencyKey
-      ? clientIdempotencyKey(this.serviceName ?? "", serviceName, opts.tenantId ?? "", versioned, opts.idempotencyKey)
-      : undefined
-    if (cacheKey && this.idempotencyCache.isEnabled() && this.idempotencyCache.has(cacheKey)) {
-      const entry = this.idempotencyCache.get(cacheKey)!
+    const mode = opts?.idempotencyMode ?? this.idempotencyMode
+    const supplied = mode === "off" ? undefined : opts?.idempotencyKey
+    const cacheKey =
+      supplied && this.idempotencyCache.isEnabled()
+        ? clientIdempotencyKey(this.serviceName ?? "", serviceName, opts?.tenantId ?? "", this.versionedMethod(method, opts), supplied)
+        : undefined
+    const fingerprint = cacheKey ? payloadFingerprint(params) : undefined
+    const entry = cacheKey ? this.idempotencyCache.get(cacheKey) : undefined
+    if (entry) {
       // The key must not alias a response produced for a different payload.
       if (entry.f !== undefined && entry.f !== fingerprint) {
         throw new MessagingError(ErrorCode.IDEMPOTENCY_KEY_CONFLICT, {
@@ -293,12 +294,12 @@ export class ClientRuntime {
       return entry.v as T
     }
 
-    const retryIdemKey = opts?.idempotencyKey ?? uuidv7()
+    const retryIdemKey = supplied || (mode === "auto" ? uuidv7() : undefined)
 
     const result = await this.shutdown.trackInflight(() =>
       runClientPipeline<T>(
         this.circuitBreaker,
-        this.retryOptions,
+        retryIdemKey ? this.retryOptions : { ...this.retryOptions, enabled: false },
         this.breakerKey(serviceName, method),
         async (attempt, signal) => {
           const startMs = Date.now()
@@ -374,11 +375,12 @@ export class ClientRuntime {
 
   async emit(spec: ClientEmitSpec): Promise<void> {
     const { serviceName, method, params, opts, send, mapError } = spec
-    const idemKey = opts?.idempotencyKey ?? uuidv7()
+    const mode = opts?.idempotencyMode ?? this.idempotencyMode
+    const idemKey = mode === "off" ? undefined : (opts?.idempotencyKey ?? (mode === "auto" ? uuidv7() : undefined))
     // A retried one-way emit can double-execute non-idempotent effects: a
     // transport failure does not prove the send was lost. Retry only when the
     // caller supplied an idempotency key the server can dedupe on.
-    const retryOptions = opts?.idempotencyKey ? this.retryOptions : { ...this.retryOptions, enabled: false }
+    const retryOptions = idemKey && opts?.idempotencyKey ? this.retryOptions : { ...this.retryOptions, enabled: false }
     return this.shutdown.trackInflight(() =>
       runClientPipeline<void>(
         this.circuitBreaker,

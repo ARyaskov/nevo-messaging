@@ -24,6 +24,7 @@ export interface CacheableKeyContext {
 }
 
 export interface CacheableConfig {
+  maxBytes?: number
   ttlMs?: number
   maxEntries?: number
   /** Whatever you leave out of the key is shared across callers. */

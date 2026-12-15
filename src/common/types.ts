@@ -139,7 +139,11 @@ export interface CircuitBreakerOptions {
   maxKeys?: number
 }
 
+export type IdempotencyMode = import("./idempotency-mode").IdempotencyMode
+
 export interface IdempotencyOptions {
+  /** Optional cap on the serialized weight of L1 entries, including keys. */
+  maxBytes?: number
   enabled?: boolean
   maxEntries?: number
   ttlMs?: number
@@ -223,6 +227,7 @@ export interface TransportClientOptions {
   codec?: import("./codec").Codec | string
   logger?: import("./logger").NevoLogger
   backoff?: BackoffOptions
+  idempotencyMode?: IdempotencyMode
   retry?: RetryOptions
   circuitBreaker?: CircuitBreakerOptions
   idempotency?: IdempotencyOptions

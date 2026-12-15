@@ -5,6 +5,7 @@ export const SIGNALS_METADATA_KEY = "nevo:signals"
 export const LEGACY_SIGNALS_METADATA_KEY = "kafka:signals"
 
 export interface SignalOptions {
+  idempotency?: boolean
   version?: string
   schema?: unknown
   resultSchema?: unknown

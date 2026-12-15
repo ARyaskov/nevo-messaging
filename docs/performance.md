@@ -128,3 +128,14 @@ Or use `--inspect` + Chrome DevTools' Performance tab. Common bottlenecks:
 - Resilience composition has a default eight-call physical invocation budget across transport retry, adaptive retry, and hedge copies — see [retry.md](./retry.md) and [hedging.md](./hedging.md).
 - There is no built-in tail-based sampler — use the OTel Collector.
 - Distributed rate limiting uses `RedisRateLimiter`; distributed idempotency uses `RedisIdempotencyStore` or `EtcdIdempotencyStore`. The in-memory variants remain per-process.
+
+### RPC deduplication costs
+
+The default client mode `auto` keeps a stable key across retries. Use
+`idempotencyMode: "explicit"` for calls that should only use caller-supplied
+keys, or `"off"` for single-attempt reads. Both modes disable automatic
+query retries when no key is sent. An individual call overrides the client mode.
+Only set `idempotency: false` on a signal that tolerates duplicate execution.
+The optional `maxBytes` on an L1 cache or cacheable method caps the combined
+serialized weight of keys and values. It is a storage budget, not a heap limit.
+Entries larger than the budget bypass the cache.

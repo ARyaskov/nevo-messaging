@@ -107,7 +107,7 @@ interface MethodDescriptor {
   limiter: RateLimiter | null
   cacheable: CacheableConfig | undefined
   cache: LruCache<unknown> | undefined
-  ownSchema: unknown
+  validator: ReturnType<typeof toValidator>
   resilience: CompiledResilience | undefined
 }
 
@@ -180,6 +180,7 @@ export class RouterRuntime {
   private readonly rateLimiter: RateLimiter
   private readonly ownsRateLimiter: boolean
   private readonly ownedLimiters: RateLimiter[] = []
+  private readonly validators = new Map<SignalMetadata, ReturnType<typeof toValidator>>()
   private readonly signalsByName = new Map<string, SignalMetadata[]>()
   private readonly signalNames: string[] = []
   private readonly contractDescriptors: ContractMethodDescriptor[] = []
@@ -223,6 +224,7 @@ export class RouterRuntime {
         this.signalsByName.set(s.signalName, arr)
       }
       arr.push(s)
+      if (s.options?.schema) this.validators.set(s, toValidator(s.options.schema))
       if (!s.signalName.startsWith("nevo.")) {
         const types = Array.isArray(this.serviceType) ? this.serviceType : [this.serviceType]
         const owner = types.find((t) => typeof t.prototype?.[s.methodName] === "function")
@@ -271,6 +273,7 @@ export class RouterRuntime {
       replayGuard,
       rateLimiter: this.rateLimiter,
       idem,
+      deduplicate: (parsed) => this.resolveSignal(parsed.name, parsed.version)?.options?.idempotency !== false,
       dlq: this.dlq,
       accessControl: liveAccessControl,
       before: classMeta.routerMeta.before,
@@ -334,9 +337,14 @@ export class RouterRuntime {
       limiter,
       cacheable,
       cache: cacheable
-        ? new LruCache<unknown>({ enabled: true, ttlMs: cacheable.ttlMs ?? 60_000, maxEntries: cacheable.maxEntries ?? 1024 })
+        ? new LruCache<unknown>({
+            enabled: true,
+            ttlMs: cacheable.ttlMs ?? 60_000,
+            maxEntries: cacheable.maxEntries ?? 1024,
+            maxBytes: cacheable.maxBytes
+          })
         : undefined,
-      ownSchema: getSchemaFor(serviceInstance, serviceMethod),
+      validator: toValidator(getSchemaFor(serviceInstance, serviceMethod)),
       resilience
     }
     byMethod.set(serviceMethod, descriptor)
@@ -386,6 +394,14 @@ export class RouterRuntime {
     })
   }
 
+  private resolveSignal(name: string, requestedVersion: string | null) {
+    const candidates = this.signalsByName.get(name)
+    if (!candidates) return undefined
+    return requestedVersion
+      ? candidates.find((c) => (c.version || this.defaultVersion) === requestedVersion)
+      : (candidates.find((c) => (c.version || this.defaultVersion) === this.defaultVersion) ?? candidates[0])
+  }
+
   private async dispatchSignal(
     controller: any,
     args: {
@@ -418,9 +434,7 @@ export class RouterRuntime {
       return this.fail(uuid, method, meta, ErrorCode.METHOD_NOT_FOUND, message)
     }
 
-    const signalHandler = requestedVersion
-      ? candidates.find((c) => (c.version || this.defaultVersion) === requestedVersion)
-      : (candidates.find((c) => (c.version || this.defaultVersion) === this.defaultVersion) ?? candidates[0])
+    const signalHandler = this.resolveSignal(parsed.name, requestedVersion)
     if (!signalHandler) {
       return this.fail(uuid, method, meta, ErrorCode.UNSUPPORTED_VERSION, `No handler matching version ${requestedVersion} for ${parsed.name}`)
     }
@@ -476,17 +490,14 @@ export class RouterRuntime {
       }
     }
 
-    const schema = signalHandler.options?.schema ?? descriptor.ownSchema
-    if (schema) {
-      const validator = toValidator(schema)
-      if (validator) {
-        try {
-          processedParams = validator.parse(processedParams)
-        } catch (err: any) {
-          const errPayload =
-            err instanceof MessagingError ? toWireError(err) : { code: ErrorCode.VALIDATION_FAILED, message: err?.message || "validation failed" }
-          return { response: { uuid, method, params: { result: "error", error: errPayload }, meta } }
-        }
+    const validator = signalHandler.options?.schema ? this.validators.get(signalHandler) : descriptor.validator
+    if (validator) {
+      try {
+        processedParams = validator.parse(processedParams)
+      } catch (err: any) {
+        const errPayload =
+          err instanceof MessagingError ? toWireError(err) : { code: ErrorCode.VALIDATION_FAILED, message: err?.message || "validation failed" }
+        return { response: { uuid, method, params: { result: "error", error: errPayload }, meta } }
       }
     }
 
