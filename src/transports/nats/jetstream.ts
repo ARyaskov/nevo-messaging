@@ -1,4 +1,6 @@
 import type { NatsConnection } from "@nats-io/nats-core"
+import { setTimeout as sleep } from "node:timers/promises"
+import { registerNatsReceiver, waitForNatsDrain } from "./lifecycle"
 import { getJetStreamModule } from "../optional-deps"
 import { Codec, getDefaultCodec, getDefaultLogger, NevoLogger, MessagingError, ErrorCode } from "../../common"
 
@@ -100,23 +102,26 @@ export class JetStreamHelper {
       await jsm.consumers.info(opts.streamName, opts.durableName)
       await jsm.consumers.update(opts.streamName, opts.durableName, cfg)
     } catch {
-      await jsm.consumers.add(opts.streamName, cfg)
+      await jsm.consumers.add(opts.streamName, { ...cfg, ack_policy: js.AckPolicy?.Explicit ?? "explicit" })
     }
   }
 
   async pullSubscribe<T = unknown>(
-    opts: JetStreamConsumerOptions & { batch?: number; expires?: number; idleHeartbeat?: number },
+    opts: JetStreamConsumerOptions & { batch?: number; expires?: number; idleHeartbeat?: number; shutdownTimeoutMs?: number },
     handler: (data: T, ctx: JsMessageContext) => Promise<void> | void
   ): Promise<JsSubscription> {
     const js = getJetStreamModule() as any
     const client = js.jetstream(this.nc)
     await this.ensureConsumer(opts)
     const consumer = await client.consumers.get(opts.streamName, opts.durableName)
-    let stopped = false
+    const shutdownTimeoutMs = opts.shutdownTimeoutMs ?? 30_000
+    if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) throw new RangeError("JetStream shutdownTimeoutMs must be non-negative")
+    const stop = new AbortController()
+    let deadlineReached = false
     let activeMsgs: { stop(): void } | null = null
 
     const pump = async () => {
-      while (!stopped) {
+      while (!stop.signal.aborted) {
         try {
           const msgs = await consumer.consume({
             max_messages: opts.batch ?? 32,
@@ -124,14 +129,14 @@ export class JetStreamHelper {
             idle_heartbeat: opts.idleHeartbeat ?? 1000
           })
           activeMsgs = msgs
-          if (stopped) {
+          if (stop.signal.aborted) {
             try {
               msgs.stop()
             } catch {}
             return
           }
           for await (const m of msgs) {
-            if (stopped) break
+            if (stop.signal.aborted) break
             let value: T
             try {
               value = this.codec.decode<T>(m.data)
@@ -142,37 +147,53 @@ export class JetStreamHelper {
             }
             const info = m.info
             const ctx: JsMessageContext = {
-              ack: () => m.ack(),
-              nack: (delayMs?: number) => m.nak(delayMs),
-              term: () => m.term(),
-              working: () => m.working(),
+              ack: () => {
+                if (!deadlineReached) m.ack()
+              },
+              nack: (delayMs?: number) => {
+                if (!deadlineReached) m.nak(delayMs)
+              },
+              term: () => {
+                if (!deadlineReached) m.term()
+              },
+              working: () => {
+                if (!deadlineReached) m.working()
+              },
               meta: { seq: info?.streamSequence ?? 0, numDelivered: info?.deliveryCount ?? 1, numPending: info?.pending ?? 0 }
             }
             try {
               await handler(value, ctx)
             } catch (err) {
               this.logger.error({ event: "jetstream.handler_error", err: (err as Error)?.message })
-              m.nak()
+              ctx.nack()
             }
           }
         } catch (err) {
-          if (!stopped) {
+          if (!stop.signal.aborted) {
             this.logger.warn({ event: "jetstream.consume_loop_error", err: (err as Error)?.message })
-            await new Promise((r) => setTimeout(r, 500))
+            await sleep(500, undefined, { signal: stop.signal }).catch((error) => {
+              if (!stop.signal.aborted) throw error
+            })
           }
         }
       }
     }
 
-    void pump()
-    return {
-      unsubscribe: async () => {
-        stopped = true
+    let stopping: Promise<void> | undefined
+    const stopReceiving = (timeoutMs = shutdownTimeoutMs) =>
+      (stopping ??= (async () => {
+        stop.abort()
         try {
           activeMsgs?.stop()
         } catch {}
-      }
-    }
+        deadlineReached = !(await waitForNatsDrain(pumping, Math.min(timeoutMs, shutdownTimeoutMs)))
+        if (deadlineReached) this.logger.warn({ event: "jetstream.shutdown_timeout", durableName: opts.durableName })
+        unregister()
+      })())
+
+    const unregister = registerNatsReceiver(this.nc, stopReceiving)
+    const pumping = pump()
+    return { unsubscribe: stopReceiving }
   }
 }
 

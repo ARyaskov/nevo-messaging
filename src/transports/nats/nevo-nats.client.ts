@@ -1,3 +1,4 @@
+import { drainNatsConnection, stopNatsReceivers } from "./lifecycle"
 import type { NatsConnection, Subscription as NatsSubscription, ConnectionOptions, MsgHdrs } from "@nats-io/nats-core"
 import type { OnModuleDestroy } from "@nestjs/common"
 import { uuidv7 } from "../../common/uuid"
@@ -55,6 +56,8 @@ export interface NevoNatsClientOptions extends TransportClientOptions {
 export class NevoNatsClient implements OnModuleDestroy {
   private nc: NatsConnection | null = null
   private connectingPromise: Promise<NatsConnection> | null = null
+  private closed = false
+  private closePromise?: Promise<void>
   private readonly runtime: ClientRuntime
   private readonly serviceNames: string[]
   private readonly timeoutMs: number
@@ -142,11 +145,16 @@ export class NevoNatsClient implements OnModuleDestroy {
   }
 
   async ensureConnection(): Promise<NatsConnection> {
+    if (this.closed) throw new MessagingError(ErrorCode.CONNECTION_LOST, { message: "NATS client is closed" })
     if (this.nc) return this.nc
     if (this.connectingPromise) return this.connectingPromise
     const { connect } = getNatsModule()
     this.connectingPromise = connect(this.connectionOpts)
-      .then((nc) => {
+      .then(async (nc) => {
+        if (this.closed) {
+          await nc.close()
+          throw new MessagingError(ErrorCode.CONNECTION_LOST, { message: "NATS client is closed" })
+        }
         this.nc = nc
         this.afterConnect(nc)
         return nc
@@ -641,18 +649,27 @@ export class NevoNatsClient implements OnModuleDestroy {
     return this.close()
   }
 
-  async close(timeoutMs = 30_000): Promise<void> {
+  close(timeoutMs = 30_000): Promise<void> {
+    return (this.closePromise ??= this.finishClose(timeoutMs))
+  }
+
+  private async finishClose(timeoutMs: number): Promise<void> {
+    const deadline = performance.now() + timeoutMs
     if (this.discoveryTimer) clearInterval(this.discoveryTimer)
     this.discoveryRegistry.stopBackgroundPrune()
     if (this.discoverySubscription) this.discoverySubscription.unsubscribe()
     for (const sub of this.subscriptions) sub.unsubscribe()
     this.subscriptions.clear()
-    await this.runtime.close(timeoutMs)
-    if (this.nc) {
-      try {
-        await this.nc.drain()
-      } catch {}
-      this.nc = null
+
+    const connectionAtStart = this.nc
+    const receivers = connectionAtStart ? stopNatsReceivers(connectionAtStart, timeoutMs) : undefined
+    await Promise.all([this.runtime.close(timeoutMs), receivers])
+    this.closed = true
+    const connection = this.nc
+    this.nc = null
+    if (connection) {
+      if (connection !== connectionAtStart) await stopNatsReceivers(connection, Math.max(0, deadline - performance.now()))
+      await drainNatsConnection(connection, deadline - performance.now())
     }
   }
 }

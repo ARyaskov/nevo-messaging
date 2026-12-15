@@ -19,12 +19,15 @@ export interface NevoHttp2ClientOptions extends TransportClientOptions {
   timeoutMs?: number
 }
 
-type SessionEntry = { session: http2.ClientHttp2Session; url: URL; closed: boolean }
+type SessionEntry = { session: http2.ClientHttp2Session; url: URL }
 
 export class NevoHttp2Client {
   private readonly runtime: ClientRuntime
   private readonly serviceUrls: Map<string, string>
   private readonly sessions = new Map<string, SessionEntry>()
+  private readonly openSessions = new Set<http2.ClientHttp2Session>()
+  private closed = false
+  private closePromise?: Promise<void>
 
   constructor(serviceUrls: Record<string, string>, options?: NevoHttp2ClientOptions) {
     this.serviceUrls = new Map(Object.entries(serviceUrls).map(([k, v]) => [k.toLowerCase(), v]))
@@ -36,6 +39,7 @@ export class NevoHttp2Client {
   }
 
   private async getSession(serviceName: string): Promise<SessionEntry> {
+    if (this.closed) throw new MessagingError(ErrorCode.CONNECTION_LOST, { message: "HTTP/2 client is closed" })
     const normalized = normalizeServiceName(serviceName)
     const url = this.serviceUrls.get(normalized)
     if (!url) {
@@ -48,10 +52,12 @@ export class NevoHttp2Client {
     if (existing && !existing.session.destroyed && !existing.session.closed) return existing
     const u = new URL(url)
     const session = http2.connect(u.origin)
-    const entry: SessionEntry = { session, url: u, closed: false }
+    const entry: SessionEntry = { session, url: u }
     this.sessions.set(normalized, entry)
-    session.on("close", () => {
-      entry.closed = true
+    this.openSessions.add(session)
+    session.once("close", () => {
+      this.openSessions.delete(session)
+      if (this.sessions.get(normalized) === entry) this.sessions.delete(normalized)
     })
     session.on("error", (err) => {
       this.runtime.logger.warn({ event: "http2.session.error", err: err.message })
@@ -134,7 +140,9 @@ export class NevoHttp2Client {
       }
       chunks.push(c)
     })
+    let ended = false
     stream.on("end", () => {
+      ended = true
       clearTimeout(timer)
       void (async () => {
         try {
@@ -160,6 +168,10 @@ export class NevoHttp2Client {
         err instanceof MessagingError ? err : new MessagingError(ErrorCode.CONNECTION_LOST, { message: err?.message ?? "stream error" }, serviceName)
       )
     })
+    stream.on("close", () => {
+      clearTimeout(timer)
+      if (!ended) reject(new MessagingError(ErrorCode.CONNECTION_LOST, { message: "HTTP/2 stream closed before the reply ended" }, serviceName))
+    })
     stream.end(request.payload)
     return promise
   }
@@ -168,15 +180,18 @@ export class NevoHttp2Client {
     return this.serviceUrls.keys().toArray()
   }
 
-  async close(timeoutMs = 30_000): Promise<void> {
-    for (const [, entry] of this.sessions) {
-      entry.closed = true
-      try {
-        entry.session.close()
-      } catch {}
-    }
-    this.sessions.clear()
+  close(timeoutMs = 30_000): Promise<void> {
+    return (this.closePromise ??= this.finishClose(timeoutMs))
+  }
+
+  private async finishClose(timeoutMs: number): Promise<void> {
     await this.runtime.close(timeoutMs)
+    this.closed = true
+    // The runtime has drained or reached the shutdown deadline. Destroy every
+    // session, including a superseded session still draining after GOAWAY.
+    for (const session of this.openSessions) session.destroy()
+    this.openSessions.clear()
+    this.sessions.clear()
   }
 }
 

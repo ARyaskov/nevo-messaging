@@ -17,6 +17,7 @@ import {
 } from "../../common"
 import { getNatsModule } from "../optional-deps"
 import { NATS_SCATTER_SUFFIX, NevoNatsClient } from "./nevo-nats.client"
+import { drainNatsConnection, registerNatsReceiver, waitForNatsDrain } from "./lifecycle"
 
 export interface NatsSignalRouterOptions extends SignalRouterOptions {
   servers?: string[]
@@ -26,6 +27,8 @@ export interface NatsSignalRouterOptions extends SignalRouterOptions {
   queueGroup?: string
   /** Maximum active handlers per subscription. Default 1 preserves delivery order. */
   concurrency?: number
+  /** Maximum time to finish accepted handlers and drain the connection. Default 30 seconds. */
+  shutdownTimeoutMs?: number
   codec?: Codec | string
   compression?: { enabled?: boolean; algorithm?: "gzip" | "deflate" | "zstd"; threshold?: number; level?: number; async?: boolean }
   /** @deprecated Replies are encoded per request. This option has no effect. */
@@ -42,12 +45,16 @@ export interface NatsSignalRouterOptions extends SignalRouterOptions {
 }
 
 const DEFAULT_NATS_CLIENT_TOKEN = "NEVO_NATS_CLIENT"
+const stopRouter = Symbol("stopNatsRouter")
+const destroyRouter = Symbol("destroyNatsRouter")
 
 export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?: NatsSignalRouterOptions) {
   const codec: Codec = typeof options?.codec === "string" ? getCodec(options.codec) : (options?.codec as Codec) || getDefaultCodec()
   const compression = resolveCompressionOptions(options?.compression)
   const concurrency = options?.concurrency ?? 1
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError("NATS router concurrency must be a positive integer")
+  const shutdownTimeoutMs = options?.shutdownTimeoutMs ?? 30_000
+  if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) throw new RangeError("NATS router shutdownTimeoutMs must be non-negative")
 
   return createSignalRouterDecorator(
     serviceType,
@@ -63,7 +70,6 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
     },
     (target, eventPattern, handlerName) => {
       target.prototype.natsConnection = null
-      target.prototype.__natsRouterOwnsConnection = false
 
       const reuseClient = options?.reuseClient !== false
       const clientToken: any = options?.clientToken || DEFAULT_NATS_CLIENT_TOKEN
@@ -123,10 +129,9 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
         }
 
         this.natsConnection = nc
-        this.__natsRouterOwnsConnection = ownsConnection
-        this.__natsRouterStopped = false
+        const stop = new AbortController()
         const subscriptions = new Set<Subscription>()
-        this.__natsRouterSubscriptions = subscriptions
+        let deadlineReached = false
 
         const handleMessage = async (msg: Msg) => {
           try {
@@ -137,11 +142,11 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
             enforcePayloadLimit(raw, maxPayloadBytes)
             const payload = codec.decode(raw)
             const result = await this[handlerName](payload)
-            if (msg.reply && result) {
+            if (msg.reply && result && !deadlineReached) {
               const outBuf = codec.encode(result)
               const out = compression.async ? await maybeCompressAsync(outBuf, compression) : maybeCompress(outBuf, compression)
               const replyHeaders = this.__buildReplyHeaders(out.encoding)
-              nc!.publish(msg.reply, out.data, replyHeaders ? { headers: replyHeaders } : undefined)
+              if (!deadlineReached) nc!.publish(msg.reply, out.data, replyHeaders ? { headers: replyHeaders } : undefined)
             }
           } catch (err) {
             logger.error({ event: "nats.router.handler_error", err: (err as Error)?.message })
@@ -161,6 +166,7 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
           const active = new Set<Promise<void>>()
           try {
             for await (const msg of sub) {
+              if (stop.signal.aborted) break
               if (concurrency === 1) {
                 await handleMessage(msg)
                 continue
@@ -178,36 +184,54 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
         }
 
         const start = async (subject: string, queue?: string) => {
-          while (!this.__natsRouterStopped && nc && nc.isClosed?.() !== true) {
+          while (!stop.signal.aborted && nc && nc.isClosed?.() !== true) {
             try {
               await subscribeAndPump(subject, queue)
               break
             } catch (err) {
+              if (stop.signal.aborted) return
               logger.warn({ event: "nats.router.subscription_loop_error", err: (err as Error)?.message }, "Re-subscribing after error")
-              await sleep(1000)
+              await sleep(1000, undefined, { signal: stop.signal }).catch((error) => {
+                if (!stop.signal.aborted) throw error
+              })
             }
           }
         }
         const reportPumpError = (err: unknown) => logger.error({ event: "nats.router.pump_crashed", err: (err as Error)?.message })
-        void start(eventPattern, options?.queueGroup ?? eventPattern).catch(reportPumpError)
-        void start(`${eventPattern}${NATS_SCATTER_SUFFIX}`).catch(reportPumpError)
+        let stopping: Promise<void> | undefined
+        const stopReceiving = (timeoutMs = shutdownTimeoutMs) =>
+          (stopping ??= (async () => {
+            const deadline = performance.now() + Math.min(timeoutMs, shutdownTimeoutMs)
+            stop.abort()
+            for (const sub of subscriptions) {
+              subscriptions.delete(sub)
+              try {
+                sub.unsubscribe()
+              } catch {}
+            }
+            deadlineReached = !(await waitForNatsDrain(pumps, deadline - performance.now()))
+            if (deadlineReached) logger.warn({ event: "nats.router.shutdown_timeout", topic: eventPattern })
+            unregister()
+            if (ownsConnection) await drainNatsConnection(nc, deadline - performance.now())
+          })())
+
+        const unregister = registerNatsReceiver(nc, stopReceiving)
+        this[stopRouter] = stopReceiving
+        const pumps = Promise.all([
+          start(eventPattern, options?.queueGroup ?? eventPattern).catch(reportPumpError),
+          start(`${eventPattern}${NATS_SCATTER_SUFFIX}`).catch(reportPumpError)
+        ])
       }
 
       const originalOnModuleDestroy = target.prototype.onModuleDestroy || function () {}
-      target.prototype.onModuleDestroy = async function () {
-        this.__natsRouterStopped = true
-        await originalOnModuleDestroy.call(this)
-        for (const subscription of this.__natsRouterSubscriptions ?? []) {
+      target.prototype.onModuleDestroy = function (): Promise<void> {
+        return (this[destroyRouter] ??= (async () => {
           try {
-            this.__natsRouterSubscriptions.delete(subscription)
-            subscription.unsubscribe()
-          } catch {}
-        }
-        if (this.natsConnection && this.__natsRouterOwnsConnection) {
-          try {
-            await this.natsConnection.close()
-          } catch {}
-        }
+            await this[stopRouter]?.()
+          } finally {
+            await originalOnModuleDestroy.call(this)
+          }
+        })())
       }
     }
   )

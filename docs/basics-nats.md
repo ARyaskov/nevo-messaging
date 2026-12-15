@@ -149,6 +149,10 @@ await this.subscribeWildcard("orders.>", (msg, ctx) => { ... }) // raw subject p
 
 For at-least-once delivery with real acknowledgement use the JetStream helper (`getJetStreamHelper(nc)`): `ensureStream`, `ensureConsumer`, `pullSubscribe`, whose context exposes `ack()`, `nack(delayMs?)`, `term()` and `working()`. See [capability-matrix.md](./capability-matrix.md#nats--the-most-capable-transport).
 
+New consumers created by the helper use explicit acknowledgement. Existing consumers retain their broker-side acknowledgement policy. Check that policy before relying on manual acknowledgement for an existing durable consumer.
+
+JetStream unsubscribe stops pulling and waits for the current handler to finish. Set `shutdownTimeoutMs` on `pullSubscribe()` to change the 30-second wait. The NATS signal router supports the same setting for draining accepted requests. When a router and JetStream consumers share a Nevo NATS client connection, client shutdown waits for their drains before closing that connection.
+
 ## Reconnect behavior
 
 The driver listens for `disconnect`, `reconnect`, and `error` events. Pending subscriptions are re-armed on reconnect. With `reconnect.maxAttempts: -1` the client retries forever; positive values cap attempts.
