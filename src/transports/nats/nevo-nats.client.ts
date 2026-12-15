@@ -29,23 +29,14 @@ import {
   mapLimit
 } from "../../common"
 import { getNatsModule } from "../optional-deps"
+import { natsConnectionOptions, type NatsConnectionSettings } from "./connection-options"
 
 // Cap on concurrent async encode+compress operations during a batch publish.
 const BATCH_ENCODE_CONCURRENCY = 16
 export const NATS_SCATTER_SUFFIX = ".scatter"
 
-export interface NevoNatsClientOptions extends TransportClientOptions {
-  servers?: string[]
+export interface NevoNatsClientOptions extends TransportClientOptions, NatsConnectionSettings {
   timeoutMs?: number
-  reconnect?: {
-    enabled?: boolean
-    maxAttempts?: number
-    timeWaitMs?: number
-    jitterMs?: number
-    jitterTlsMs?: number
-    waitOnFirstConnect?: boolean
-    lazyConnect?: boolean
-  }
   jetstream?: {
     enabled?: boolean
   }
@@ -66,9 +57,7 @@ export class NevoNatsClient implements OnModuleDestroy {
   private readonly logger: NevoLogger
   private readonly codec: Codec
   private readonly maxPayloadBytes: number
-  private readonly servers: string[]
   private readonly connectionOpts: ConnectionOptions
-  private readonly lazyConnect: boolean
   private readonly discoveryRegistry = new DiscoveryRegistry()
   private readonly discoveryEnabled: boolean
   private readonly discoveryHeartbeatIntervalMs: number
@@ -93,8 +82,6 @@ export class NevoNatsClient implements OnModuleDestroy {
     this.logger = this.runtime.logger
     this.codec = this.runtime.codec
     this.maxPayloadBytes = this.runtime.maxPayloadBytes
-    this.servers = options?.servers && options.servers.length > 0 ? options.servers : ["nats://127.0.0.1:4222"]
-    this.lazyConnect = options?.reconnect?.lazyConnect === true
     this.jetstreamEnabled = options?.jetstream?.enabled === true
     // Opt-in: announcements go to a shared, unauthenticated subject.
     this.discoveryEnabled = options?.discovery?.enabled === true
@@ -105,19 +92,7 @@ export class NevoNatsClient implements OnModuleDestroy {
     this.port = options?.discovery?.port
     this.version = options?.discovery?.version
 
-    const reconnectEnabled = options?.reconnect?.enabled !== false
-    const maxAttempts = options?.reconnect?.maxAttempts ?? -1
-    const timeWaitMs = options?.reconnect?.timeWaitMs ?? 5000
-    const waitOnFirstConnect = options?.reconnect?.waitOnFirstConnect ?? !this.lazyConnect
-
-    this.connectionOpts = {
-      servers: this.servers,
-      maxReconnectAttempts: reconnectEnabled ? maxAttempts : 0,
-      reconnectTimeWait: timeWaitMs,
-      reconnectJitter: options?.reconnect?.jitterMs,
-      reconnectJitterTLS: options?.reconnect?.jitterTlsMs,
-      waitOnFirstConnect
-    }
+    this.connectionOpts = natsConnectionOptions(options)
 
     if (preConnected) {
       this.nc = preConnected

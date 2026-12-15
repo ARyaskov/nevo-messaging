@@ -16,11 +16,11 @@ import {
   resolveCompressionOptions
 } from "../../common"
 import { getNatsModule } from "../optional-deps"
+import { natsConnectionOptions, type NatsConnectionSettings } from "./connection-options"
 import { NATS_SCATTER_SUFFIX, NevoNatsClient } from "./nevo-nats.client"
 import { drainNatsConnection, registerNatsReceiver, waitForNatsDrain } from "./lifecycle"
 
-export interface NatsSignalRouterOptions extends SignalRouterOptions {
-  servers?: string[]
+export interface NatsSignalRouterOptions extends SignalRouterOptions, NatsConnectionSettings {
   reuseClient?: boolean
   clientToken?: string | symbol
   /** Core NATS queue group for commands. Defaults to the request subject. */
@@ -33,15 +33,6 @@ export interface NatsSignalRouterOptions extends SignalRouterOptions {
   compression?: { enabled?: boolean; algorithm?: "gzip" | "deflate" | "zstd"; threshold?: number; level?: number; async?: boolean }
   /** @deprecated Replies are encoded per request. This option has no effect. */
   responseCache?: { enabled?: boolean; maxEntries?: number; ttlMs?: number }
-  reconnect?: {
-    enabled?: boolean
-    maxAttempts?: number
-    timeWaitMs?: number
-    jitterMs?: number
-    jitterTlsMs?: number
-    waitOnFirstConnect?: boolean
-    lazyConnect?: boolean
-  }
 }
 
 const DEFAULT_NATS_CLIENT_TOKEN = "NEVO_NATS_CLIENT"
@@ -111,20 +102,7 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
 
         if (!nc) {
           const { connect } = getNatsModule()
-          const servers = options?.servers && options.servers.length > 0 ? options.servers : ["nats://127.0.0.1:4222"]
-          const reconnectEnabled = options?.reconnect?.enabled !== false
-          const maxAttempts = options?.reconnect?.maxAttempts ?? -1
-          const timeWaitMs = options?.reconnect?.timeWaitMs ?? 5000
-          const lazyConnect = options?.reconnect?.lazyConnect === true
-          const waitOnFirstConnect = options?.reconnect?.waitOnFirstConnect ?? !lazyConnect
-          nc = await connect({
-            servers,
-            maxReconnectAttempts: reconnectEnabled ? maxAttempts : 0,
-            reconnectTimeWait: timeWaitMs,
-            reconnectJitter: options?.reconnect?.jitterMs,
-            reconnectJitterTLS: options?.reconnect?.jitterTlsMs,
-            waitOnFirstConnect
-          })
+          nc = await connect(natsConnectionOptions(options))
           ownsConnection = true
         }
 
