@@ -20,7 +20,7 @@ It reflects the actual client implementations under `src/transports/*/nevo-*.cli
 | Consumer `ack`/`nack` | JetStream only¹ | ✅ (offset commit)² | no-op³ | — | no-op³ | no-op³ | no-op³ |
 
 ¹ Core NATS `subscribe` exposes `ack`/`nack` on the context but they are **no-ops** (core NATS is fire-and-forget). Real acknowledgement comes from the JetStream helper. <br>
-² Kafka `subscribe` performs a real offset commit on `ack` when you opt in with `{ ack: true }`; `nack` logs and lets the broker redeliver. <br>
+² Kafka `subscribe` commits the offset after all matching handlers have successfully finished and, in manual mode, acknowledged the record. Kafka retries `nack` and handler errors before resolving the offset. <br>
 ³ The context still carries `ack`/`nack` for a uniform handler signature, but they do nothing — these transports don't model per-message acknowledgement.
 
 ## Per-transport notes
@@ -36,7 +36,7 @@ NATS is the reference transport and the only one with the full advanced surface:
 ### Kafka
 
 - Full core surface. `subscribe` runs a consumer-group `eachMessage` loop.
-- **Acknowledgement is real but opt-in.** With `subscribe(..., { ack: true })` the handler context's `ack()` commits the message offset (manual commit); without it, offsets follow kafkajs's default auto-commit. `nack(reason)` logs and relies on the broker to redeliver (no commit advances the offset).
+- **Manual acknowledgement is opt-in.** With `subscribe(..., { ack: true })`, each matching handler must call `ack()` during the attempt and return successfully. The consumer commits the offset once for the record. In automatic mode, KafkaJS resolves the offset after the callback succeeds. A `nack(reason)` or thrown error retries before resolution in both modes. See [Kafka delivery and dead letters](./basics-kafka.md#subscription-delivery-and-dead-letters).
 - No `requestMany` / `subscribeWildcard` / JetStream — those are NATS-specific.
 
 ### HTTP (SSE)

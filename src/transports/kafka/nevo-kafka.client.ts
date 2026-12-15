@@ -1,8 +1,9 @@
 import { ClientKafka } from "@nestjs/microservices"
+import { setTimeout as sleep } from "node:timers/promises"
 import type { OnModuleDestroy } from "@nestjs/common"
 import { lastValueFrom, timeout, TimeoutError as RxTimeoutError } from "rxjs"
 import { uuidv7 } from "../../common/uuid"
-import type { Consumer, Producer, Kafka as KafkaType } from "kafkajs"
+import type { Consumer, EachMessagePayload, Producer, Kafka as KafkaType } from "kafkajs"
 import {
   MessagingError,
   TimeoutError,
@@ -38,12 +39,14 @@ export interface NevoKafkaClientOptions extends TransportClientOptions {
   timeoutMs?: number
   brokers?: string[]
   stickyRouter?: boolean
+  dlq?: DlqRouter | { enabled?: boolean }
 }
 
 interface StickyHandlerEntry {
   method: string
   filter?: SubscriptionOptions["filter"]
   maxAttempts: number
+  routeToDlq: boolean
   handler: (data: unknown, context: SubscriptionContext) => Promise<void> | void
 }
 
@@ -51,13 +54,9 @@ interface StickyGroup {
   consumer: Consumer
   dispatcher: Map<string, Set<StickyHandlerEntry>>
   manualAck: boolean
-  deliveryCounts: Map<string, number>
   running: boolean
   lifecycle: Promise<void>
 }
-
-// Defensive upper bound on a consumer's deliveryCounts map.
-const MAX_DELIVERY_COUNTS = 10_000
 
 interface KafkaEncodedRequest {
   key: string
@@ -118,7 +117,7 @@ export class NevoKafkaClient implements OnModuleDestroy {
     this.host = options?.discovery?.host
     this.port = options?.discovery?.port
     this.version = options?.discovery?.version
-    this.dlq = new DlqRouter({ enabled: (options as any)?.dlq?.enabled === true })
+    this.dlq = options?.dlq instanceof DlqRouter ? options.dlq : new DlqRouter({ enabled: options?.dlq?.enabled === true })
     this.enableStickyRouter = (options as any)?.stickyRouter !== false
 
     const { Kafka } = getKafkaModule()
@@ -321,34 +320,91 @@ export class NevoKafkaClient implements OnModuleDestroy {
     await lastValueFrom(this.kafkaClient.emit(DEFAULT_BROADCAST_TOPIC, { key, value: Buffer.from(value), headers: this.toKafkaHeaders(encoding) }))
   }
 
-  // Evict oldest-first (insertion order) once the counter map exceeds its cap.
-  private boundDeliveryCounts(counts: Map<string, number>): void {
-    if (counts.size <= MAX_DELIVERY_COUNTS) return
-    for (const key of counts.keys()) {
-      counts.delete(key)
-      if (counts.size <= MAX_DELIVERY_COUNTS) break
+  private async waitForSubscriptionRetry(attempt: number, heartbeat: EachMessagePayload["heartbeat"]): Promise<void> {
+    const { baseMs, maxMs } = this.runtime.retryOptions
+    const delay = Math.min(maxMs, baseMs * 2 ** (attempt - 1))
+    for (let remaining = delay; remaining > 0;) {
+      const interval = Math.min(remaining, 1_000)
+      await sleep(interval)
+      remaining -= interval
+      await heartbeat()
     }
   }
 
-  private resumeBackoffMs(attempts: number): number {
-    const exp = this.runtime.retryOptions.baseMs * Math.pow(2, Math.max(0, attempts - 1))
-    return Math.min(this.runtime.retryOptions.maxMs, exp)
-  }
-
-  // Pause the partition and resume after a backoff so the failed message is redelivered.
-  private scheduleResume(pause: () => () => void, attempts: number): void {
-    let resume: () => void
-    try {
-      resume = pause()
-    } catch {
-      return
-    }
-    const timer = setTimeout(() => {
+  private async processSubscriptionMessage(
+    consumer: Consumer,
+    { topic, partition, message, heartbeat }: EachMessagePayload,
+    entries: Iterable<StickyHandlerEntry>,
+    manualAck: boolean
+  ): Promise<void> {
+    if (message.value) {
+      let payload: { method: string; params: unknown; meta?: MessageMeta } | undefined
       try {
-        resume()
-      } catch {}
-    }, this.resumeBackoffMs(attempts))
-    if (typeof timer.unref === "function") timer.unref()
+        const encoding = message.headers?.["content-encoding"]?.toString()
+        const decoded = await this.decodePayload<typeof payload>(message.value, encoding)
+        if (!decoded || typeof decoded.method !== "string") throw new Error("Kafka subscription envelope requires a method")
+        payload = decoded
+      } catch (err) {
+        this.logger.error({ event: "kafka.parse_error", topic, err: (err as Error)?.message }, "Failed to parse subscription message")
+        await this.dlq.route({ topic, reason: "parse-error", error: { message: (err as Error)?.message }, ts: Date.now() }, { requireSink: true })
+      }
+
+      if (payload) {
+        const methodName = parseMethod(payload.method).name
+        // Snapshot this delivery's handlers. Adding or removing a subscription
+        // while a handler awaits must not change the commit decision.
+        const matching = [...entries].filter(
+          (entry) => (!entry.method || entry.method === payload.method || entry.method === methodName) && matchesFilter(entry.filter, payload.meta)
+        )
+        for (const entry of matching) {
+          for (let attempt = 1; ; attempt++) {
+            let acknowledged = !manualAck
+            let negativeAck: Error | undefined
+            try {
+              await entry.handler(payload.params, {
+                meta: payload.meta ?? {},
+                ack: async () => {
+                  acknowledged = true
+                },
+                nack: async (reason) => {
+                  negativeAck = new Error(reason || "Kafka subscription handler rejected the delivery")
+                }
+              })
+              if (negativeAck) throw negativeAck
+              if (!acknowledged) throw new Error("Kafka subscription handler returned without acknowledging its delivery")
+              break
+            } catch (err) {
+              const error = err instanceof Error ? err : new Error(String(err))
+              this.logger.error({ event: "kafka.handler_error", topic, offset: message.offset, attempt, err: error.message })
+              if (attempt >= entry.maxAttempts) {
+                if (!entry.routeToDlq) throw error
+                await this.dlq.route(
+                  {
+                    topic,
+                    reason: `delivery-exceeded:${attempt}`,
+                    error: { message: error.message },
+                    meta: payload.meta,
+                    rawPayload: payload,
+                    ts: Date.now()
+                  },
+                  { requireSink: true }
+                )
+                break
+              }
+            }
+            await this.waitForSubscriptionRetry(attempt, heartbeat)
+          }
+        }
+      }
+    }
+
+    // KafkaJS resolves the record only once the callback returns successfully.
+    // Hold that boundary through retries and DLQ routing, then advance once
+    // for the entire record, even when no handler matches.
+    if (manualAck) {
+      const offset = (BigInt(message.offset) + 1n).toString()
+      await consumer.commitOffsets([{ topic, partition, offset }])
+    }
   }
 
   async subscribe<T = unknown>(
@@ -365,82 +421,34 @@ export class NevoKafkaClient implements OnModuleDestroy {
     const topic = isBroadcast ? DEFAULT_BROADCAST_TOPIC : `${normalized}${DEFAULT_SUBSCRIPTION_SUFFIX}`
     const manualAck = options?.ack === true
     const maxAttempts = options?.maxDeliveryAttempts ?? 3
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+      throw new RangeError("Kafka maxDeliveryAttempts must be a positive safe integer")
+    }
+    const entry: StickyHandlerEntry = {
+      method,
+      filter: options?.filter,
+      maxAttempts,
+      routeToDlq: options?.dlq !== false,
+      handler: (data, context) => handler(data as T, context)
+    }
 
     if (this.enableStickyRouter && explicitGroupId) {
-      return this.subscribeSticky(topic, method, explicitGroupId, options, manualAck, maxAttempts, handler as any)
+      return this.subscribeSticky(topic, explicitGroupId, options, manualAck, entry)
     }
 
     const groupId = explicitGroupId || `nevo-sub-${this.serviceName || "client"}-${uuidv7()}`
     const consumer = this.sharedKafkaForSubs.consumer({ groupId, allowAutoTopicCreation: true })
     await consumer.connect()
-    await consumer.subscribe({ topic, fromBeginning: options?.fromBeginning || false })
-
-    const deliveryCounts = new Map<string, number>()
-
-    await consumer.run({
-      autoCommit: !manualAck,
-      eachMessage: async ({ topic, partition, message, pause }) => {
-        if (!message.value) return
-        let payload: any
-        try {
-          const encoding = message.headers?.["content-encoding"]?.toString?.()
-          payload = await this.decodePayload(message.value, encoding)
-        } catch (err) {
-          this.logger.error({ event: "kafka.parse_error", topic, err: (err as Error)?.message }, "Failed to parse subscription message")
-          await this.dlq.route({ topic, reason: "parse-error", error: { message: (err as Error)?.message }, ts: Date.now() })
-          return
-        }
-        if (method && payload.method !== method && parseMethod(payload.method ?? "").name !== method) return
-        if (!matchesFilter(options?.filter, payload.meta)) return
-
-        const msgKey = `${topic}:${partition}:${message.offset}`
-        const attempts = (deliveryCounts.get(msgKey) ?? 0) + 1
-        deliveryCounts.set(msgKey, attempts)
-        this.boundDeliveryCounts(deliveryCounts)
-
-        const context: SubscriptionContext = {
-          meta: payload.meta || {},
-          ack: async () => {
-            if (!manualAck) return
-            const nextOffset = (Number(message.offset) + 1).toString()
-            await consumer.commitOffsets([{ topic, partition, offset: nextOffset }])
-            deliveryCounts.delete(msgKey)
-          },
-          nack: async (reason) => {
-            this.logger.warn({ event: "kafka.nack", topic, offset: message.offset, reason })
-          }
-        }
-
-        try {
-          await handler(payload.params as T, context)
-          deliveryCounts.delete(msgKey)
-        } catch (err) {
-          this.logger.error({ event: "kafka.handler_error", topic, err: (err as Error)?.message }, "subscription handler failed")
-          if (attempts >= maxAttempts) {
-            await this.dlq.route({
-              topic,
-              reason: `delivery-exceeded:${attempts}`,
-              error: { message: (err as Error)?.message },
-              meta: payload.meta,
-              rawPayload: payload,
-              ts: Date.now()
-            })
-            deliveryCounts.delete(msgKey)
-            if (manualAck) {
-              const nextOffset = (Number(message.offset) + 1).toString()
-              await consumer.commitOffsets([{ topic, partition, offset: nextOffset }])
-            }
-            return
-          }
-          if (manualAck) {
-            this.scheduleResume(pause, attempts)
-          } else {
-            // Rethrow so kafkajs does not resolve the offset and redelivers the message.
-            throw err
-          }
-        }
-      }
-    })
+    try {
+      await consumer.subscribe({ topic, fromBeginning: options?.fromBeginning || false })
+      await consumer.run({
+        autoCommit: !manualAck,
+        eachMessage: (delivery) => this.processSubscriptionMessage(consumer, delivery, [entry], manualAck)
+      })
+    } catch (error) {
+      await consumer.disconnect().catch(() => {})
+      throw error
+    }
 
     this.subscriptionConsumers.add(consumer)
     return {
@@ -451,14 +459,12 @@ export class NevoKafkaClient implements OnModuleDestroy {
     }
   }
 
-  private async subscribeSticky<T>(
+  private async subscribeSticky(
     topic: string,
-    method: string,
     groupId: string,
     options: SubscriptionOptions | undefined,
     manualAck: boolean,
-    maxAttempts: number,
-    handler: (data: T, context: SubscriptionContext) => Promise<void> | void
+    entry: StickyHandlerEntry
   ): Promise<Subscription> {
     const group = await this.ensureStickyGroup(groupId, manualAck)
     // The commit mode is fixed by the group's first subscriber; a later, differing
@@ -469,15 +475,11 @@ export class NevoKafkaClient implements OnModuleDestroy {
         `Sticky consumer group "${groupId}" already runs with ack=${group.manualAck}; this subscription's ack=${manualAck} is ignored. Use a distinct groupId for a different ack mode.`
       )
     }
-    const entry: StickyHandlerEntry = {
-      method,
-      filter: options?.filter,
-      maxAttempts,
-      handler: handler as any
-    }
     let topicEntries = group.dispatcher.get(topic)
-    if (!topicEntries) {
-      topicEntries = new Set()
+    if (topicEntries) {
+      topicEntries.add(entry)
+    } else {
+      topicEntries = new Set([entry])
       group.dispatcher.set(topic, topicEntries)
       try {
         await this.addStickyTopic(group, topic, options?.fromBeginning || false)
@@ -486,7 +488,6 @@ export class NevoKafkaClient implements OnModuleDestroy {
         throw err
       }
     }
-    topicEntries.add(entry)
 
     return {
       unsubscribe: async () => {
@@ -524,7 +525,6 @@ export class NevoKafkaClient implements OnModuleDestroy {
       consumer,
       dispatcher: new Map<string, Set<StickyHandlerEntry>>(),
       manualAck,
-      deliveryCounts: new Map<string, number>(),
       running: false,
       lifecycle: Promise.resolve()
     }
@@ -548,74 +548,10 @@ export class NevoKafkaClient implements OnModuleDestroy {
   }
 
   private async runStickyGroup(group: StickyGroup): Promise<void> {
-    const { consumer, dispatcher, manualAck, deliveryCounts } = group
+    const { consumer, dispatcher, manualAck } = group
     await consumer.run({
       autoCommit: !manualAck,
-      eachMessage: async ({ topic, partition, message, pause }) => {
-        const entries = dispatcher.get(topic)
-        if (!entries || entries.size === 0 || !message.value) return
-        let payload: any
-        try {
-          const encoding = message.headers?.["content-encoding"]?.toString?.()
-          payload = await this.decodePayload(message.value, encoding)
-        } catch (err) {
-          this.logger.error({ event: "kafka.parse_error", topic, err: (err as Error)?.message })
-          await this.dlq.route({ topic, reason: "parse-error", error: { message: (err as Error)?.message }, ts: Date.now() })
-          return
-        }
-
-        const msgKey = `${topic}:${partition}:${message.offset}`
-        const attempts = (deliveryCounts.get(msgKey) ?? 0) + 1
-        deliveryCounts.set(msgKey, attempts)
-        this.boundDeliveryCounts(deliveryCounts)
-
-        let retryScheduled = false
-        let redeliveryError: unknown
-        for (const entry of entries) {
-          if (entry.method && payload.method !== entry.method && parseMethod(payload.method ?? "").name !== entry.method) continue
-          if (!matchesFilter(entry.filter, payload.meta)) continue
-
-          const context: SubscriptionContext = {
-            meta: payload.meta || {},
-            ack: async () => {
-              if (!manualAck) return
-              const nextOffset = (Number(message.offset) + 1).toString()
-              await consumer.commitOffsets([{ topic, partition, offset: nextOffset }])
-              deliveryCounts.delete(msgKey)
-            },
-            nack: async (reason) => {
-              this.logger.warn({ event: "kafka.nack", topic, offset: message.offset, reason })
-            }
-          }
-
-          try {
-            await entry.handler(payload.params, context)
-          } catch (err) {
-            this.logger.error({ event: "kafka.handler_error", topic, err: (err as Error)?.message })
-            if (attempts >= (entry.maxAttempts ?? 3)) {
-              await this.dlq.route({
-                topic,
-                reason: `delivery-exceeded:${attempts}`,
-                error: { message: (err as Error)?.message },
-                meta: payload.meta,
-                rawPayload: payload,
-                ts: Date.now()
-              })
-            } else if (manualAck && !retryScheduled) {
-              // Pause once for the whole batch of matching handlers.
-              this.scheduleResume(pause, attempts)
-              retryScheduled = true
-            } else if (!manualAck) {
-              redeliveryError = err
-            }
-          }
-        }
-        // Rethrow so kafkajs does not resolve the offset and redelivers the message.
-        // Succeeded sibling handlers will run again; handlers are expected to be idempotent.
-        if (redeliveryError !== undefined) throw redeliveryError
-        // Drop the per-offset counter unless a redelivery is pending.
-        if (!retryScheduled) deliveryCounts.delete(msgKey)
-      }
+      eachMessage: (delivery) => this.processSubscriptionMessage(consumer, delivery, dispatcher.get(delivery.topic) ?? [], manualAck)
     })
   }
 

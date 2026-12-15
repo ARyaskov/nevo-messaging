@@ -6,6 +6,7 @@ import {
   DEFAULT_DISCOVERY_TOPIC,
   DEFAULT_SUBSCRIPTION_SUFFIX,
   Codec,
+  type DlqRouter,
   BackoffOptions,
   RetryOptions,
   CircuitBreakerOptions,
@@ -49,7 +50,7 @@ export interface KafkaClientFactoryOptions {
   security?: SecurityOptions
   tracing?: TracingOptions
   timeoutMs?: number
-  dlq?: { enabled?: boolean }
+  dlq?: DlqRouter | { enabled?: boolean }
   discovery?: {
     enabled?: boolean
     heartbeatIntervalMs?: number

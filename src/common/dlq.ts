@@ -161,13 +161,17 @@ export class DlqRouter {
     return out
   }
 
-  async route(entry: DlqEntry): Promise<void> {
+  async route(entry: DlqEntry, opts?: { requireSink?: boolean }): Promise<void> {
+    if (opts?.requireSink && (!this.enabled || this.sinks.length === 0)) {
+      throw new Error("Dead-letter delivery requires an enabled DLQ sink")
+    }
     if (!this.enabled) return
     const safe = this.redact(entry.id ? entry : { ...entry, id: uuidv7() })
     for (const sink of this.sinks) {
       try {
         await sink(safe)
       } catch (err) {
+        if (opts?.requireSink) throw err
         console.error("[NevoMessaging][DLQ] sink failed", err)
       }
     }

@@ -1,14 +1,11 @@
-import { test, mock } from "node:test"
+import { test } from "node:test"
 import assert from "node:assert/strict"
 import { NevoKafkaClient } from "../src/transports/kafka/nevo-kafka.client"
 import { JsonCodec } from "../src/common/codec"
+import { DlqRouter } from "../src/common/dlq"
 
-// These tests exercise the consumer-side logic of NevoKafkaClient against a faked
-// kafkajs. We never connect to a broker: the fake consumer just captures the
-// `eachMessage` callback registered by `consumer.run(...)` so the test can drive
-// it directly with hand-crafted messages, and we hand it a `pause` stub matching
-// kafkajs' contract (pause() pauses the partition and returns a resume thunk).
-
+// Capture the callback registered with KafkaJS to inspect delivery decisions
+// before any subsequent broker message can be resolved.
 interface FakeConsumer {
   _eachMessage?: (payload: any) => Promise<void>
   _subscribedTopics: string[]
@@ -73,14 +70,15 @@ const SILENT_LOGGER: any = {
   }
 }
 
-function makeClient(fakeKafka: ReturnType<typeof makeFakeKafka>, codec: JsonCodec): NevoKafkaClient {
+function makeClient(fakeKafka: ReturnType<typeof makeFakeKafka>, codec: JsonCodec, dlq?: DlqRouter): NevoKafkaClient {
   const fakeClientKafka: any = { subscribeToResponseOf() {}, emit() {}, send() {} }
   const client = new NevoKafkaClient(fakeClientKafka, ["svc"], {
     discovery: { enabled: false },
     devtools: false,
     codec,
     logger: SILENT_LOGGER,
-    retry: { baseMs: 5, maxMs: 10, jitter: false }
+    retry: { baseMs: 1, maxMs: 2, jitter: false },
+    dlq
   } as any)
   // Swap the real (unconnected) kafkajs instance for our fake so subscribe() builds
   // fake consumers whose eachMessage we can invoke by hand.
@@ -92,119 +90,133 @@ function encodeMsg(codec: JsonCodec, method: string, params: any = {}, meta: any
   return Buffer.from(codec.encode({ uuid: "u1", method, params, meta }))
 }
 
-test("plain subscribe: a manual-ack handler error schedules a resume instead of leaving the partition paused", async () => {
+function deliver(consumer: FakeConsumer, codec: JsonCodec, offset: string, method = "doit", params: unknown = {}): Promise<void> {
+  return consumer._eachMessage!({
+    topic: consumer._subscribedTopics[0],
+    partition: 0,
+    message: { value: encodeMsg(codec, method, params), offset, headers: {} },
+    heartbeat: async () => {}
+  })
+}
+
+for (const sticky of [false, true]) {
+  const label = sticky ? "sticky" : "plain"
+  test(`${label} subscribe retries nack before committing an exact Kafka offset`, async (t) => {
+    const codec = new JsonCodec()
+    const fakeKafka = makeFakeKafka()
+    const client = makeClient(fakeKafka, codec)
+    t.after(() => client.close())
+    let attempts = 0
+    await client.subscribe("svc", "doit", { ack: true, groupId: sticky ? "group" : undefined }, async (_, ctx) => {
+      attempts++
+      assert.deepEqual(fakeKafka.consumers[0]._committed, [])
+      if (attempts === 1) await ctx.nack!("retry")
+      else await ctx.ack()
+    })
+    const consumer = fakeKafka.consumers[0]
+    await deliver(consumer, codec, "9007199254740993")
+    assert.equal(attempts, 2)
+    assert.deepEqual(consumer._committed, [{ topic: consumer._subscribedTopics[0], partition: 0, offset: "9007199254740994" }])
+  })
+}
+
+test("sticky subscribe commits once after all matching handlers acknowledge", async (t) => {
   const codec = new JsonCodec()
   const fakeKafka = makeFakeKafka()
   const client = makeClient(fakeKafka, codec)
-  try {
-    let handlerCalls = 0
-    await client.subscribe("svc", "doit", { ack: true, maxDeliveryAttempts: 3 }, async () => {
-      handlerCalls++
-      throw new Error("boom")
-    })
+  t.after(() => client.close())
+  const options = { ack: true, groupId: "group" }
+  let firstCalls = 0
+  await client.subscribe("svc", "doit", options, async (_, ctx) => {
+    firstCalls++
+    await ctx.ack()
+  })
+  let secondCalls = 0
+  await client.subscribe("svc", "doit", options, async (_, ctx) => {
+    secondCalls++
+    assert.deepEqual(fakeKafka.consumers[0]._committed, [])
+    // An early ack must not survive subsequent failure of the same attempt.
+    await ctx.ack()
+    if (secondCalls === 1) throw new Error("retry")
+  })
 
-    const consumer = fakeKafka.consumers[0]
-    const topic = consumer._subscribedTopics[0]
-
-    let pauseCalls = 0
-    let resumeCalls = 0
-    const pause = () => {
-      pauseCalls++
-      return () => {
-        resumeCalls++
-      }
-    }
-
-    mock.timers.enable({ apis: ["setTimeout"] })
-    try {
-      await consumer._eachMessage!({
-        topic,
-        partition: 0,
-        message: { value: encodeMsg(codec, "doit", { n: 1 }), offset: "0", headers: {} },
-        pause
-      })
-
-      assert.equal(handlerCalls, 1)
-      assert.equal(pauseCalls, 1, "the partition should be paused on handler failure")
-      assert.equal(resumeCalls, 0, "resume must be deferred behind a backoff, not called inline")
-
-      mock.timers.tick(60_000)
-      assert.equal(resumeCalls, 1, "the partition must be resumed after the backoff (no permanent stall)")
-    } finally {
-      mock.timers.reset()
-    }
-  } finally {
-    await client.close()
-  }
+  const consumer = fakeKafka.consumers[0]
+  await deliver(consumer, codec, "4")
+  assert.deepEqual([firstCalls, secondCalls], [1, 2])
+  assert.deepEqual(
+    consumer._committed.map(({ offset }) => offset),
+    ["5"]
+  )
 })
 
-test("sticky subscribe: a message matching no handler does not retain a deliveryCounts entry", async () => {
+test("manual ack advances past filtered records but retries a missing acknowledgement", async (t) => {
   const codec = new JsonCodec()
   const fakeKafka = makeFakeKafka()
   const client = makeClient(fakeKafka, codec)
-  try {
-    await client.subscribe("svc", "wanted", { groupId: "g1", ack: true }, async () => {})
-
-    const consumer = fakeKafka.consumers[0]
-    const topic = consumer._subscribedTopics[0]
-    const group = (client as any).stickyGroups.get("g1")
-
-    // A message whose method matches none of the registered handlers must be
-    // dropped without leaving a counter behind (the leak this guards against).
-    await consumer._eachMessage!({
-      topic,
-      partition: 0,
-      message: { value: encodeMsg(codec, "unwanted", {}), offset: "7", headers: {} },
-      pause: () => () => {}
-    })
-
-    assert.equal(group.deliveryCounts.size, 0, "non-matching messages must not accumulate counter entries")
-  } finally {
-    await client.close()
-  }
+  t.after(() => client.close())
+  let attempts = 0
+  await client.subscribe("svc", "doit", { ack: true }, async (_, ctx) => {
+    if (++attempts > 1) await ctx.ack()
+  })
+  const consumer = fakeKafka.consumers[0]
+  await deliver(consumer, codec, "0", "filtered")
+  assert.equal(attempts, 0)
+  await deliver(consumer, codec, "1")
+  assert.equal(attempts, 2)
+  assert.deepEqual(
+    consumer._committed.map(({ offset }) => offset),
+    ["1", "2"]
+  )
 })
 
-test("sticky subscribe: a manual-ack handler error schedules a resume and retains the counter for retry", async () => {
+for (const sinkFails of [false, true]) {
+  test(`exhausted delivery ${sinkFails ? "leaves the offset uncommitted on DLQ failure" : "waits for DLQ before committing"}`, async (t) => {
+    const codec = new JsonCodec()
+    const fakeKafka = makeFakeKafka()
+    const sinkEntered = Promise.withResolvers<void>()
+    const sinkRelease = Promise.withResolvers<void>()
+    const dlq = new DlqRouter({
+      sinks: [
+        async (entry) => {
+          assert.equal(entry.reason, "delivery-exceeded:2")
+          sinkEntered.resolve()
+          await sinkRelease.promise
+          if (sinkFails) throw new Error("DLQ unavailable")
+        }
+      ]
+    })
+    const client = makeClient(fakeKafka, codec, dlq)
+    t.after(() => client.close())
+    await client.subscribe("svc", "doit", { ack: true, maxDeliveryAttempts: 2 }, () => {
+      throw new Error("handler failed")
+    })
+    const consumer = fakeKafka.consumers[0]
+    const delivery = deliver(consumer, codec, "0")
+    await Promise.race([sinkEntered.promise, delivery])
+    assert.deepEqual(consumer._committed, [])
+    sinkRelease.resolve()
+    if (sinkFails) {
+      await assert.rejects(delivery, /DLQ unavailable/)
+      assert.deepEqual(consumer._committed, [])
+    } else {
+      await delivery
+      assert.deepEqual(
+        consumer._committed.map(({ offset }) => offset),
+        ["1"]
+      )
+    }
+  })
+}
+
+test("auto commit propagates exhausted delivery if no DLQ sink is configured", async (t) => {
   const codec = new JsonCodec()
   const fakeKafka = makeFakeKafka()
   const client = makeClient(fakeKafka, codec)
-  try {
-    await client.subscribe("svc", "wanted", { groupId: "g2", ack: true, maxDeliveryAttempts: 3 }, async () => {
-      throw new Error("boom")
-    })
-
-    const consumer = fakeKafka.consumers[0]
-    const topic = consumer._subscribedTopics[0]
-    const group = (client as any).stickyGroups.get("g2")
-
-    let pauseCalls = 0
-    let resumeCalls = 0
-    const pause = () => {
-      pauseCalls++
-      return () => {
-        resumeCalls++
-      }
-    }
-
-    mock.timers.enable({ apis: ["setTimeout"] })
-    try {
-      await consumer._eachMessage!({
-        topic,
-        partition: 0,
-        message: { value: encodeMsg(codec, "wanted", {}), offset: "3", headers: {} },
-        pause
-      })
-
-      assert.equal(pauseCalls, 1, "the partition should be paused on handler failure")
-      assert.equal(resumeCalls, 0, "resume must be deferred behind a backoff")
-      assert.equal(group.deliveryCounts.size, 1, "a retrying message must keep its counter so attempts accumulate")
-
-      mock.timers.tick(60_000)
-      assert.equal(resumeCalls, 1, "the partition must be resumed after the backoff")
-    } finally {
-      mock.timers.reset()
-    }
-  } finally {
-    await client.close()
-  }
+  t.after(() => client.close())
+  await client.subscribe("svc", "doit", { maxDeliveryAttempts: 1 }, async (_, ctx) => {
+    await ctx.nack!("retry me")
+  })
+  const consumer = fakeKafka.consumers[0]
+  await assert.rejects(deliver(consumer, codec, "0"), /enabled DLQ sink/)
+  assert.deepEqual(consumer._committed, [])
 })

@@ -81,18 +81,28 @@ If you need a different topic name, run kafkajs directly for that path; the fram
 
 Multiple controllers in the same process share a single consumer per group ID. This avoids rebalance storms when one process exposes many controllers.
 
-## DLQ on delivery exhaustion
+## Subscription delivery and dead letters
 
-When `retryAttempts` is exhausted on the consumer side, the failing envelope is forwarded to the configured DLQ:
+In manual mode, call `await ctx.ack()` inside the handler after its side effects have settled. The promise records the handler's decision. Kafka commits once after every matching handler returns successfully and has acknowledged the record. Automatic mode lets KafkaJS resolve the offset after successful processing.
+
+A thrown error, `await ctx.nack(reason)`, or missing manual acknowledgement retries the current handler in place, with backoff. `maxDeliveryAttempts` is a subscription option and defaults to three. Subsequent records in that partition wait for a successful delivery or dead-letter write. A restart can replay an uncommitted record and all its handlers, so handlers with side effects should be idempotent.
+
+Pass a `DlqRouter` with an awaited sink to allow the offset to advance after attempts are exhausted. Without an enabled sink, or if a configured sink fails, the consumer callback rejects before resolving that record. A subscriber can disable dead-letter routing on exhaustion with `{ dlq: false }`. Inspect consumer failures and restart or recover the consumer after resolving the underlying issue.
 
 ```ts
+import { createNevoKafkaClient, DlqRouter } from "@riaskov/nevo-messaging"
+
 createNevoKafkaClient(["USER"], {
   clientIdPrefix: "frontend",
-  dlq: { enabled: true }
+  dlq: new DlqRouter({
+    sinks: [async (entry) => {
+      await durableDeadLetterStore.push(entry)
+    }]
+  })
 })
 ```
 
-See [dlq.md](./dlq.md). The default DLQ suffix is `.dlq` (e.g. `user-events.dlq`).
+See [dlq.md](./dlq.md) for sink and store options.
 
 ## Authentication
 
