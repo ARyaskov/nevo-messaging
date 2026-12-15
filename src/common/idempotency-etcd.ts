@@ -1,6 +1,14 @@
 import { setTimeout as sleep } from "node:timers/promises"
 import { LruIdempotencyCache } from "./idempotency"
-import { IDEMPOTENCY_IN_PROGRESS, type IdempotencyClaim, type IdempotencyStore, type StoreReadErrorPolicy } from "./idempotency-store"
+import { parseWithBigInt, stringifyWithBigInt } from "./bigint.utils"
+import {
+  idempotencyClaimFingerprint,
+  idempotencyClaimToken,
+  isIdempotencyClaim,
+  type IdempotencyClaim,
+  type IdempotencyStore,
+  type StoreReadErrorPolicy
+} from "./idempotency-store"
 import type { IdempotencyOptions } from "./types"
 import { getDefaultLogger, type NevoLogger } from "./logger"
 import { getDefaultMetrics, NEVO_METRIC_NAMES } from "./metrics"
@@ -38,6 +46,7 @@ export interface IdempotencyEtcdClient {
   delete(): EtcdDeleteBuilder
   lease(ttlSeconds: number, options?: { autoKeepAlive?: boolean }): EtcdLease
   if(key: string | Buffer, column: "Create", comparator: "==", value: number): EtcdTxn
+  if(key: string | Buffer, column: "Value", comparator: "==", value: string): EtcdTxn
 }
 
 export interface EtcdIdempotencyStoreOptions extends IdempotencyOptions {
@@ -47,8 +56,10 @@ export interface EtcdIdempotencyStoreOptions extends IdempotencyOptions {
   decode?: <T>(blob: string) => T
   /** How long an in-progress claim is retained. Default = `ttlMs`. */
   claimTtlMs?: number
-  /** On an etcd read/transaction failure: `"open"` (default) or `"closed"`. */
+  /** On an etcd read failure: `"open"` (default) or `"closed"`. */
   readErrorPolicy?: StoreReadErrorPolicy
+  /** On an etcd claim failure: `"closed"` by default, or the explicit read policy. */
+  claimErrorPolicy?: StoreReadErrorPolicy
   logger?: NevoLogger
   metrics?: ReturnType<typeof getDefaultMetrics>
 }
@@ -70,6 +81,7 @@ export class EtcdIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
   private readonly l1: LruIdempotencyCache<T>
   private readonly client: IdempotencyEtcdClient
   private readonly readErrorPolicy: StoreReadErrorPolicy
+  private readonly claimErrorPolicy: StoreReadErrorPolicy
   private readonly logger: NevoLogger
   private readonly metrics: ReturnType<typeof getDefaultMetrics>
 
@@ -79,10 +91,11 @@ export class EtcdIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     this.ttlMs = opts.ttlMs ?? 5 * 60_000
     this.claimTtlMs = opts.claimTtlMs ?? this.ttlMs
     this.keyPrefix = opts.keyPrefix ?? "nevo/idem/"
-    this.encode = opts.encode ?? ((value) => JSON.stringify(value))
-    this.decode = (opts.decode as <U>(blob: string) => U) ?? (<U>(blob: string) => JSON.parse(blob) as U)
+    this.encode = opts.encode ?? stringifyWithBigInt
+    this.decode = opts.decode ?? parseWithBigInt
     this.client = opts.client
     this.readErrorPolicy = opts.readErrorPolicy ?? "open"
+    this.claimErrorPolicy = opts.claimErrorPolicy ?? opts.readErrorPolicy ?? "closed"
     this.logger = (opts.logger ?? getDefaultLogger()).child({ component: "idempotency.etcd" })
     this.metrics = opts.metrics ?? getDefaultMetrics()
     this.l1 = new LruIdempotencyCache<T>({
@@ -104,23 +117,24 @@ export class EtcdIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     return this.client.lease(Math.max(1, Math.ceil(ttlMs / 1000)), { autoKeepAlive: false })
   }
 
-  private onReadError<R>(op: string, err: unknown, failOpenValue: R): R {
+  private onReadError<R>(op: string, err: unknown, failOpenValue: R, policy: StoreReadErrorPolicy = this.readErrorPolicy): R {
     this.metrics.incCounter(NEVO_METRIC_NAMES.storeErrors, {
       store: "idempotency.etcd",
       op,
-      policy: this.readErrorPolicy
+      policy
     })
-    this.logger.error(
-      { event: "idem.etcd.read.failed", op, policy: this.readErrorPolicy, err: (err as Error)?.message },
-      "etcd idempotency operation failed"
-    )
-    if (this.readErrorPolicy === "closed") throw err instanceof Error ? err : new Error(String(err))
+    this.logger.error({ event: "idem.etcd.read.failed", op, policy, err: (err as Error)?.message }, "etcd idempotency operation failed")
+    if (policy === "closed") throw err instanceof Error ? err : new Error(String(err))
     return failOpenValue
   }
 
   private async readReal(key: string): Promise<T | undefined> {
     const blob = await this.client.get(this.k(key)).string()
-    if (blob === null || blob === IDEMPOTENCY_IN_PROGRESS) return undefined
+    return this.cacheResult(key, blob)
+  }
+
+  private cacheResult(key: string, blob: string | null): T | undefined {
+    if (blob === null || isIdempotencyClaim(blob)) return undefined
     try {
       const decoded = this.decode<T>(blob)
       this.l1.set(key, decoded)
@@ -152,28 +166,54 @@ export class EtcdIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     }
   }
 
-  async claim(key: string, opts?: { ttlMs?: number }): Promise<IdempotencyClaim<T>> {
+  async claim(key: string, opts?: { ttlMs?: number; fingerprint?: string }): Promise<IdempotencyClaim<T>> {
     if (!this.enabled) return { acquired: true }
     const local = this.l1.get(key)
     if (local !== undefined) return { acquired: false, existing: local }
 
     const storageKey = this.k(key)
+    const token = idempotencyClaimToken(opts?.fingerprint)
     const lease = this.leaseFor(opts?.ttlMs ?? this.claimTtlMs)
     try {
-      const put = lease.put(storageKey).value(IDEMPOTENCY_IN_PROGRESS)
+      const put = lease.put(storageKey).value(token)
       const result = await this.client.if(storageKey, "Create", "==", 0).then(put).commit()
-      if (result.succeeded) return { acquired: true }
+      if (result.succeeded) return { acquired: true, token }
       await lease.revoke().catch(() => {})
     } catch (err) {
       await lease.revoke().catch(() => {})
-      return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: true })
+      return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: true }, this.claimErrorPolicy)
     }
 
     try {
-      return { acquired: false, existing: await this.readReal(key) }
+      const blob = await this.client.get(storageKey).string()
+      if (blob !== null && isIdempotencyClaim(blob)) {
+        return { acquired: false, fingerprint: idempotencyClaimFingerprint(blob) }
+      }
+      return { acquired: false, existing: this.cacheResult(key, blob) }
     } catch (err) {
-      return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: false })
+      return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: false }, this.claimErrorPolicy)
     }
+  }
+
+  async commitClaim(key: string, token: string, value: T): Promise<boolean> {
+    const blob = this.encode(value)
+    const storageKey = this.k(key)
+    const lease = this.leaseFor(this.ttlMs)
+    // A failed comparison leaves this newly allocated lease unused. When
+    // commit throws, its outcome may be unknown, so let the lease expire.
+    const result = await this.client.if(storageKey, "Value", "==", token).then(lease.put(storageKey).value(blob)).commit()
+    if (!result.succeeded) {
+      await lease.revoke().catch(() => {})
+      return false
+    }
+    this.l1.set(key, value)
+    return true
+  }
+
+  async releaseClaim(key: string, token: string): Promise<boolean> {
+    const storageKey = this.k(key)
+    const result = await this.client.if(storageKey, "Value", "==", token).then(this.client.delete().key(storageKey)).commit()
+    return result.succeeded
   }
 
   async awaitResult(key: string, opts?: { timeoutMs?: number; pollMs?: number }): Promise<T | undefined> {

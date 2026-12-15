@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { setTimeout as sleep } from "node:timers/promises"
 import { LruIdempotencyCache } from "../src/common/idempotency"
 import { RedisIdempotencyStore, type IdempotencyRedisLike } from "../src/common/idempotency-store"
+import { redisClaimEval } from "./helpers/fake-idempotency-redis"
 import { TwoTierIdempotency } from "../src/common/idempotency-runtime"
 import { Inbox } from "../src/common/inbox"
 import { RedisInboxStore, type InboxRedisClient } from "../src/common/inbox-redis"
@@ -43,6 +44,7 @@ function gaugedRedis() {
         leave()
       }
     },
+    eval: redisClaimEval(storage),
     async del(key: string) {
       return storage.delete(key) ? 1 : 0
     },
@@ -80,6 +82,7 @@ test("TwoTier: failing leader promotes ONE new leader, no claim herd, no strand"
   const runOnce = async (): Promise<{ n: number }> => {
     const b = await idem.begin("k")
     if (b.status === "hit") return b.value
+    assert.equal(b.status, "execute")
     executes++
     if (failNext) {
       failNext = false
@@ -115,6 +118,7 @@ test("TwoTier (no distributed store): failing leader lets exactly one waiter re-
   const runOnce = async (): Promise<number> => {
     const b = await idem.begin("local")
     if (b.status === "hit") return b.value
+    assert.equal(b.status, "execute")
     executes++
     if (failNext) {
       failNext = false
@@ -140,6 +144,7 @@ test("TwoTier: concurrent first-callers elect a single leader (no herd on the ha
   const runOnce = async (): Promise<number> => {
     const b = await idem.begin("cold")
     if (b.status === "hit") return b.value
+    assert.equal(b.status, "execute")
     executes++
     await idem.commit("cold", executes)
     return executes
@@ -150,6 +155,26 @@ test("TwoTier: concurrent first-callers elect a single leader (no herd on the ha
   assert.equal(executes, 1, "only one concurrent caller leads a cold key")
   for (const r of results) assert.equal(r, 1)
   assert.equal(redis.maxInFlight, 1, "no concurrent claim herd on the happy path")
+})
+
+test("TwoTier bounds local followers and settles them only after a durable commit", async () => {
+  const redis = gaugedRedis()
+  const stored = Promise.withResolvers<void>()
+  const originalEval = redis.client.eval!
+  redis.client.eval = async (script, opts) => {
+    await stored.promise
+    return originalEval(script, opts)
+  }
+  const distributed = new RedisIdempotencyStore<{ v: number; f?: string }>({ client: redis.client })
+  const idem = new TwoTierIdempotency<number>({ distributed, awaitTimeoutMs: 20 })
+  assert.deepEqual(await idem.begin("k", "first"), { status: "execute" })
+  const commit = idem.commit("k", 42, "first")
+
+  assert.deepEqual(await idem.begin("k", "second"), { status: "conflict" })
+  assert.deepEqual(await idem.begin("k", "first"), { status: "pending" })
+  stored.resolve()
+  await commit
+  assert.deepEqual(await idem.begin("k", "first"), { status: "hit", value: 42 })
 })
 
 // ===========================================================================

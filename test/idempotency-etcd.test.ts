@@ -39,8 +39,7 @@ function fakeEtcd(): IdempotencyEtcdClient & { values: Map<string, string>; txCo
     delete() {
       return {
         key(key) {
-          values.delete(String(key))
-          return Promise.resolve()
+          return new FakePut(() => values.delete(String(key)))
         }
       }
     },
@@ -52,7 +51,7 @@ function fakeEtcd(): IdempotencyEtcdClient & { values: Map<string, string>; txCo
         async revoke() {}
       }
     },
-    if(key) {
+    if(key: string | Buffer, column: "Create" | "Value", _comparator: "==", value: string | number) {
       let operation: FakePut | undefined
       return {
         then(op: unknown) {
@@ -61,7 +60,7 @@ function fakeEtcd(): IdempotencyEtcdClient & { values: Map<string, string>; txCo
         },
         async commit() {
           client.txCount = ++txCount
-          const succeeded = !values.has(String(key))
+          const succeeded = column === "Create" ? !values.has(String(key)) : values.get(String(key)) === value
           if (succeeded) operation?.commit()
           return { succeeded }
         }
@@ -77,11 +76,31 @@ test("EtcdIdempotencyStore claims atomically across replicas and publishes the r
   const a = new EtcdIdempotencyStore<{ ok: boolean }>({ client, ttlMs: 60_000 })
   const b = new EtcdIdempotencyStore<{ ok: boolean }>({ client, ttlMs: 60_000 })
 
-  assert.deepEqual(await a.claim("order-1"), { acquired: true })
-  assert.deepEqual(await b.claim("order-1"), { acquired: false, existing: undefined })
-  await a.set("order-1", { ok: true })
+  const claim = await a.claim("order-1")
+  assert.equal(claim.acquired, true)
+  assert.ok(claim.token)
+  assert.equal((await b.claim("order-1")).acquired, false)
+  assert.equal(await a.commitClaim("order-1", claim.token, { ok: true }), true)
   assert.deepEqual(await b.get("order-1"), { ok: true })
-  assert.equal(client.txCount, 2)
+  assert.equal(client.txCount, 3)
+})
+
+test("etcd rejects stale writes and deletes after lease expiry, and persists BigInt", async () => {
+  const client = fakeEtcd()
+  const a = new EtcdIdempotencyStore<bigint>({ client })
+  const b = new EtcdIdempotencyStore<bigint>({ client })
+  const first = await a.claim("shared", { fingerprint: "original" })
+  assert.ok(first.token)
+  assert.equal((await b.claim("shared")).fingerprint, "original")
+
+  client.values.clear() // Simulate the storage lease expiring while A is still running.
+  const successor = await b.claim("shared", { fingerprint: "replacement" })
+  assert.ok(successor.token)
+  assert.equal(await a.commitClaim("shared", first.token, 1n), false)
+  assert.equal(await a.releaseClaim("shared", first.token), false)
+  assert.equal((await a.claim("shared")).fingerprint, "replacement")
+  assert.equal(await b.commitClaim("shared", successor.token, 2n), true)
+  assert.equal(await a.get("shared"), 2n)
 })
 
 test("EtcdIdempotencyStore delete removes the distributed value", async () => {

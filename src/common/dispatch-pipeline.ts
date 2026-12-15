@@ -128,7 +128,6 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
   let idemKey: string | undefined
   let idemFingerprint: string | undefined
   let idemBegan = false
-  let idemCommitted = false
   let capturedError: unknown = null
 
   try {
@@ -196,7 +195,9 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
     // Only a caller-supplied key leases the dedup runtime: an envelope uuid is
     // unique per send, so keying on it paid a leader lease + commit on every
     // request with no dedup benefit (retries mint fresh uuids).
-    idemKey = suppliedIdemKey ? serverIdempotencyKey({ callerService, tenantId: meta?.tenantId, method, suppliedKey: suppliedIdemKey }) : undefined
+    idemKey = suppliedIdemKey
+      ? serverIdempotencyKey({ callerService, targetService: cfg.serviceName, tenantId: meta?.tenantId, method, suppliedKey: suppliedIdemKey })
+      : undefined
     idemFingerprint = suppliedIdemKey ? payloadFingerprint(params) : undefined
     if (idemKey && cfg.idem.isEnabled()) {
       const began = await cfg.idem.begin(idemKey, idemFingerprint)
@@ -214,6 +215,16 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
       }
       if (began.status === "hit") {
         response = { ...began.value, uuid, meta }
+        return response
+      }
+      if (began.status === "pending") {
+        response = shapeDispatchError(
+          cfg.serviceName,
+          uuid,
+          method,
+          new MessagingError(ErrorCode.SERVICE_UNAVAILABLE, { message: "An identical request is still in progress", retryable: true }),
+          meta
+        )
         return response
       }
       idemBegan = true
@@ -244,8 +255,10 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
 
     if (response.params.result !== "error") {
       if (idemKey && idemBegan) {
+        // Commit owns cleanup from here. Its outcome may be unknown on a store
+        // error, so the error path must never release a reservation by key.
+        idemBegan = false
         await cfg.idem.commit(idemKey, response, idemFingerprint)
-        idemCommitted = true
       }
       dispatched.onCommitted?.(response)
     }
@@ -311,7 +324,7 @@ export async function runDispatchPipeline(cfg: DispatchPipelineConfig, req: Disp
       } catch {}
     }
     // Release a still-held idempotency claim when nothing was committed.
-    if (idemKey && idemBegan && !idemCommitted) {
+    if (idemKey && idemBegan) {
       try {
         await cfg.idem.release(idemKey)
       } catch (releaseErr) {

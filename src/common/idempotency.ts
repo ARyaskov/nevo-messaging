@@ -3,12 +3,8 @@ import type { IdempotencyOptions } from "./types"
 import { stringifyWithBigInt } from "./bigint.utils"
 
 /**
- * Client-side cache key, shaped to mirror {@link serverIdempotencyKey}: caller,
- * tenant, versioned method and the supplied key. Version is folded into the
- * method (as the server sees it on the wire), so a version change is a miss.
- * Divergence note: the target service is part of the client key only — the
- * server omits it because each service owns its own idempotency store, while
- * one ClientRuntime can call many services and must not alias across them.
+ * Scope a key by caller, target service, tenant and versioned method.
+ * Version is folded into the method so a version change is a cache miss.
  */
 export function clientIdempotencyKey(callerService: string, targetService: string, tenantId: string, method: string, idempotencyKey: string): string {
   return `${callerService.length}:${callerService}|${targetService.length}:${targetService}|${tenantId.length}:${tenantId}|${method.length}:${method}|${idempotencyKey}`
@@ -26,20 +22,19 @@ export function payloadFingerprint(params: unknown): string {
 
 export interface ServerIdempotencyKeyInput {
   callerService?: string
+  targetService?: string
   tenantId?: string
   method: string
   suppliedKey?: string
   envelopeUuid?: string
 }
 
-/** Scoped by caller, tenant and method; the payload is compared via {@link payloadFingerprint}. */
+/** Scoped by caller, target service, tenant and method. */
 export function serverIdempotencyKey(input: ServerIdempotencyKeyInput): string | undefined {
   const base = input.suppliedKey || input.envelopeUuid
   if (!base) return undefined
   // Empty, not a placeholder: an absent caller must not alias one named "anon".
-  const caller = input.callerService ?? ""
-  const tenant = input.tenantId ?? ""
-  return `${caller.length}:${caller}|${tenant.length}:${tenant}|${input.method.length}:${input.method}|${base}`
+  return `v2|${clientIdempotencyKey(input.callerService ?? "", input.targetService ?? "", input.tenantId ?? "", input.method, base)}`
 }
 
 function detachBuffers(value: unknown, depth = 0): unknown {

@@ -1,27 +1,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { BaseMessageController } from "../src/common/base.controller"
-import { RedisIdempotencyStore, type IdempotencyRedisLike } from "../src/common/idempotency-store"
+import { RedisIdempotencyStore } from "../src/common/idempotency-store"
+import { fakeIdempotencyRedis as fakeRedis } from "./helpers/fake-idempotency-redis"
 import { ErrorCode } from "../src/common/error-code"
 import type { MessageResponse, ServiceMethodMapping } from "../src/common/types"
-
-function fakeRedis(): IdempotencyRedisLike & { storage: Map<string, string> } {
-  const storage = new Map<string, string>()
-  return {
-    storage,
-    async get(key) {
-      return storage.get(key) ?? null
-    },
-    async set(key, value, opts) {
-      if (opts.ifNotExists && storage.has(key)) return null
-      storage.set(key, value)
-      return "OK"
-    },
-    async del(key) {
-      return storage.delete(key) ? 1 : 0
-    }
-  } as IdempotencyRedisLike & { storage: Map<string, string> }
-}
 
 // Minimal concrete subclass — BaseMessageController is abstract + never extended
 // in the repo, so this also asserts the refactor kept it extensible.
@@ -92,6 +75,30 @@ test("BaseMessageController rejects one idempotency key reused for a different p
   const retry = await ctrl.handleMessage({ method: "echo.run", uuid: "u3", params: { amount: 10 }, meta: { idempotencyKey: "k" } })
   assert.deepEqual(retry.params.result, { got: { amount: 10 } })
   assert.equal(calls, 1)
+})
+
+test("BaseMessageController preserves the reservation after an indeterminate write", async () => {
+  let calls = 0
+  const shared = fakeRedis()
+  const broken = {
+    ...shared,
+    async eval() {
+      throw new Error("connection lost before confirmation")
+    }
+  }
+  const a = new TestController({ run: () => ++calls }, new RedisIdempotencyStore<MessageResponse>({ client: broken }))
+  const store = new RedisIdempotencyStore<MessageResponse>({ client: shared })
+  store.awaitResult = async () => undefined
+  const b = new TestController({ run: () => ++calls }, store)
+  const msg = (uuid: string) => ({ method: "echo.run", uuid, params: {}, meta: { idempotencyKey: "operation" } })
+
+  const first = await a.handleMessage(msg("first"))
+  assert.equal(first.params.error?.code, ErrorCode.SERVICE_UNAVAILABLE)
+  assert.equal(first.params.error?.details?.retryable, true)
+  const retry = await b.handleMessage(msg("retry"))
+  assert.equal(retry.params.error?.code, ErrorCode.SERVICE_UNAVAILABLE)
+  assert.equal(calls, 1)
+  assert.equal(shared.storage.size, 1)
 })
 
 test("BaseMessageController concurrent same-key requests execute the handler exactly once", async () => {

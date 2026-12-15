@@ -2,13 +2,11 @@ import { LruIdempotencyCache } from "./idempotency"
 import { idempotencyEnvelope, type IdempotencyEnvelope, type IdempotencyStore } from "./idempotency-store"
 import type { IdempotencyOptions } from "./types"
 import { getDefaultLogger, type NevoLogger } from "./logger"
+import { ErrorCode } from "./error-code"
+import { MessagingError } from "./errors"
 
 /** Shared two-tier (L1 LRU + in-process leader election + distributed claim) idempotency runtime. */
-export type IdempotencyBegin<T> =
-  | { status: "hit"; value: T }
-  /** The key already holds a response produced for a different payload. */
-  | { status: "conflict" }
-  | { status: "execute" }
+export type IdempotencyBegin<T> = { status: "hit"; value: T } | { status: "conflict" } | { status: "pending" } | { status: "execute" }
 
 export interface TwoTierIdempotencyOptions<T> {
   /** Provide an existing L1 cache (e.g. to share with a subclass field). */
@@ -18,13 +16,18 @@ export interface TwoTierIdempotencyOptions<T> {
   /** Optional distributed L2 (Redis, …). */
   distributed?: IdempotencyStore<IdempotencyEnvelope<T>>
   logger?: NevoLogger
-  /** Deadline for polling a peer replica's in-flight result. Default 5s. */
+  /** Maximum wait for an in-flight result. Default 5s. */
   awaitTimeoutMs?: number
 }
 
+type LeaseOutcome<T> = { status: "complete"; entry: IdempotencyEnvelope<T> } | { status: "pending"; fingerprint?: string } | { status: "retry" }
+
 interface Leader<T> {
-  resolve: (value: IdempotencyEnvelope<T>) => void
-  reject: (err: unknown) => void
+  waiters: Set<(outcome: LeaseOutcome<T>) => void>
+  fingerprint?: string
+  store?: IdempotencyStore<IdempotencyEnvelope<T>>
+  token?: string
+  committing?: boolean
 }
 
 function fingerprintConflicts(stored: string | undefined, incoming: string | undefined): boolean {
@@ -36,7 +39,6 @@ export class TwoTierIdempotency<T> {
   private readonly distributed?: IdempotencyStore<IdempotencyEnvelope<T>>
   private readonly logger: NevoLogger
   private readonly awaitTimeoutMs: number
-  private readonly inflight = new Map<string, Promise<IdempotencyEnvelope<T>>>()
   private readonly leaders = new Map<string, Leader<T>>()
 
   constructor(opts?: TwoTierIdempotencyOptions<T>) {
@@ -59,120 +61,137 @@ export class TwoTierIdempotency<T> {
   async begin(key: string, fingerprint?: string): Promise<IdempotencyBegin<T>> {
     if (!key || !this.isEnabled()) return { status: "execute" }
 
-    const settle = (entry: IdempotencyEnvelope<T>): IdempotencyBegin<T> =>
+    const deadline = performance.now() + this.awaitTimeoutMs
+    const complete = (entry: IdempotencyEnvelope<T>): IdempotencyBegin<T> =>
       fingerprintConflicts(entry.f, fingerprint) ? { status: "conflict" } : { status: "hit", value: entry.v }
+    const pending = (ownerFingerprint?: string): IdempotencyBegin<T> =>
+      fingerprintConflicts(ownerFingerprint, fingerprint) ? { status: "conflict" } : { status: "pending" }
 
-    // 1. L1.
-    if (this.l1.isEnabled()) {
+    while (true) {
       const entry = this.l1.get(key)
-      if (entry !== undefined) return settle(entry)
+      if (entry !== undefined) return complete(entry)
+
+      const current = this.leaders.get(key)
+      if (!current) break
+      if (fingerprintConflicts(current.fingerprint, fingerprint)) return { status: "conflict" }
+      const remainingMs = deadline - performance.now()
+      if (remainingMs <= 0) return pending()
+      const outcome = await this.waitForLeader(current, remainingMs)
+      if (outcome.status === "complete") return complete(outcome.entry)
+      if (outcome.status === "pending") return pending(outcome.fingerprint)
+      if (performance.now() >= deadline) return pending()
     }
 
-    // 2. In-process leader election: one caller per key leads, the rest await it.
-    while (!this.openLease(key)) {
-      const pending = this.inflight.get(key)
-      if (!pending) continue // entry vanished between checks — race for leadership again
-      try {
-        return settle(await pending)
-      } catch {
-        // The leader we were awaiting failed; loop to try to lead ourselves.
+    // No await before setting the leader. Local followers share its outcome.
+    const leader: Leader<T> = { waiters: new Set() }
+    this.leaders.set(key, leader)
+    const store = this.distributed
+    if (!store?.isEnabled()) {
+      leader.fingerprint = fingerprint
+      return { status: "execute" }
+    }
+
+    try {
+      if (!store.claim) {
+        // Legacy stores act as a remote cache and do not coordinate execution.
+        const existing = await store.get(key)
+        if (existing !== undefined) return complete(this.complete(key, existing))
+        leader.store = store
+        leader.fingerprint = fingerprint
+        return { status: "execute" }
       }
-    }
 
-    // 3. Distributed claim (cross-replica). Only the in-process leader gets here.
-    if (this.distributed?.isEnabled()) {
-      try {
-        if (typeof this.distributed.claim === "function") {
-          const claim = await this.distributed.claim(key)
-          if (!claim.acquired) {
-            let existing = claim.existing
-            if (existing === undefined && typeof this.distributed.awaitResult === "function") {
-              existing = await this.distributed.awaitResult(key, { timeoutMs: this.awaitTimeoutMs })
-            }
-            if (existing !== undefined) {
-              if (this.l1.isEnabled()) this.l1.set(key, existing)
-              this.settleLease(key, existing)
-              return settle(existing)
-            }
-            // Claim held by a peer that produced no result before the deadline — execute it ourselves.
-          }
-        } else {
-          // Store without atomic claim: legacy read-through (races).
-          const remote = await this.distributed.get(key)
-          if (remote !== undefined) {
-            if (this.l1.isEnabled()) this.l1.set(key, remote)
-            this.settleLease(key, remote)
-            return settle(remote)
-          }
-        }
-      } catch (err) {
-        // readErrorPolicy="closed" surfaces here — release the lease and fail the request.
-        this.failLease(key, err)
-        throw err
+      const claim = await store.claim(key, { fingerprint })
+      if (claim.acquired) {
+        // An explicitly fail-open fenced store has no reservation to commit.
+        if (!store.commitClaim || claim.token !== undefined) leader.store = store
+        leader.token = claim.token
+        leader.fingerprint = fingerprint
+        return { status: "execute" }
       }
-    }
 
-    return { status: "execute" }
+      const { fingerprint: ownerFingerprint } = claim
+      let existing = claim.existing
+      if (existing === undefined && !fingerprintConflicts(ownerFingerprint, fingerprint) && store.awaitResult) {
+        const remainingMs = Math.max(0, deadline - performance.now())
+        if (remainingMs > 0) existing = await store.awaitResult(key, { timeoutMs: remainingMs })
+      }
+      if (existing !== undefined) return complete(this.complete(key, existing))
+
+      this.finish(key, { status: "pending", fingerprint: ownerFingerprint })
+      return pending(ownerFingerprint)
+    } catch (err) {
+      this.finish(key, { status: "pending" })
+      throw err
+    }
   }
 
-  /** Persist `value` for `key` (L1 + awaited distributed write-through); never throws on a write failure. */
+  /** Persist the completed response before making it visible to local waiters. */
   async commit(key: string, value: T, fingerprint?: string): Promise<void> {
     if (!key) return
+    const leader = this.leaders.get(key)
     const entry = idempotencyEnvelope(value, fingerprint)
-    if (this.l1.isEnabled()) this.l1.set(key, entry)
-    this.settleLease(key, entry)
-    if (this.distributed?.isEnabled()) {
+    if (leader?.store) {
+      leader.committing = true
       try {
-        await this.distributed.set(key, entry)
+        if (leader.token !== undefined && leader.store.commitClaim) {
+          if (!(await leader.store.commitClaim(key, leader.token, entry))) {
+            throw new Error("Idempotency claim was lost before the result could be stored")
+          }
+        } else {
+          await leader.store.set(key, entry)
+        }
       } catch (err) {
-        this.logger.warn(
-          { event: "idem.commit.write.failed", err: (err as Error)?.message },
-          "Distributed idempotency write failed; result kept in L1 only"
-        )
+        this.logger.warn({ event: "idem.commit.write.failed", err: (err as Error)?.message }, "Could not commit the idempotency result")
+        this.finish(key, { status: "pending" })
+        throw new MessagingError(ErrorCode.SERVICE_UNAVAILABLE, {
+          message: "The idempotency result could not be recorded",
+          retryable: true
+        })
       }
     }
+    this.complete(key, entry)
   }
 
-  /** Drop the claim without storing a result (handler error / early return). */
-  async release(key: string, err?: unknown): Promise<void> {
+  /** Drop a reservation acquired for an unsuccessful handler. */
+  async release(key: string, _err?: unknown): Promise<void> {
     if (!key) return
-    this.failLease(key, err ?? new Error("idempotency lease released"))
-    if (this.distributed?.isEnabled() && typeof this.distributed.delete === "function") {
-      try {
-        await this.distributed.delete(key)
-      } catch {
-        // The sentinel carries a TTL, so a failed delete self-heals.
+    const leader = this.leaders.get(key)
+    if (!leader || leader.committing) return
+    try {
+      if (leader.token !== undefined && leader.store?.releaseClaim) {
+        await leader.store.releaseClaim(key, leader.token)
+      } else if (leader.store?.claim && leader.store.delete) {
+        await leader.store.delete(key)
       }
+    } finally {
+      // Keep the local lease until release completes so a new local leader
+      // cannot race a distributed release of the previous reservation.
+      this.finish(key, { status: "retry" })
     }
   }
 
-  // Synchronously claim in-process leadership for `key`; no `await`, so check + set are atomic.
-  private openLease(key: string): boolean {
-    if (this.inflight.has(key)) return false
-    let resolve!: (value: IdempotencyEnvelope<T>) => void
-    let reject!: (err: unknown) => void
-    const p = new Promise<IdempotencyEnvelope<T>>((res, rej) => {
-      resolve = res
-      reject = rej
+  private waitForLeader(leader: Leader<T>, remainingMs: number): Promise<LeaseOutcome<T>> {
+    return new Promise((resolve) => {
+      const settle = (outcome: LeaseOutcome<T>) => {
+        clearTimeout(timer)
+        leader.waiters.delete(settle)
+        resolve(outcome)
+      }
+      const timer = setTimeout(() => settle({ status: "pending" }), Math.ceil(remainingMs))
+      leader.waiters.add(settle)
     })
-    // Pre-attach a no-op catch so a rejection (release) is never an unhandled one.
-    p.catch(() => {})
-    this.inflight.set(key, p)
-    this.leaders.set(key, { resolve, reject })
-    return true
   }
 
-  private settleLease(key: string, value: IdempotencyEnvelope<T>): void {
-    const leader = this.leaders.get(key)
-    if (leader) leader.resolve(value)
-    this.leaders.delete(key)
-    this.inflight.delete(key)
+  private complete(key: string, entry: IdempotencyEnvelope<T>): IdempotencyEnvelope<T> {
+    this.l1.set(key, entry)
+    this.finish(key, { status: "complete", entry })
+    return entry
   }
 
-  private failLease(key: string, err: unknown): void {
+  private finish(key: string, outcome: LeaseOutcome<T>): void {
     const leader = this.leaders.get(key)
-    if (leader) leader.reject(err)
     this.leaders.delete(key)
-    this.inflight.delete(key)
+    for (const waiter of leader?.waiters ?? []) waiter(outcome)
   }
 }

@@ -1,11 +1,28 @@
 import { setTimeout as sleep } from "node:timers/promises"
+import { randomUUID } from "node:crypto"
 import { LruIdempotencyCache } from "./idempotency"
+import { parseWithBigInt, stringifyWithBigInt } from "./bigint.utils"
 import type { IdempotencyOptions } from "./types"
 import { getDefaultLogger, type NevoLogger } from "./logger"
 import { getDefaultMetrics, NEVO_METRIC_NAMES } from "./metrics"
 
 /** Marker stored while a handler runs, before the real result exists. */
 export const IDEMPOTENCY_IN_PROGRESS = "\u0000nevo:idem:in-progress\u0000"
+const CLAIM_PREFIX = "nevo:idem:claim:"
+
+export function idempotencyClaimToken(fingerprint?: string): string {
+  return `${CLAIM_PREFIX}${randomUUID()}:${fingerprint ?? ""}`
+}
+
+export function isIdempotencyClaim(blob: string): boolean {
+  return blob === IDEMPOTENCY_IN_PROGRESS || blob.startsWith(CLAIM_PREFIX)
+}
+
+export function idempotencyClaimFingerprint(blob: string): string | undefined {
+  if (!blob.startsWith(CLAIM_PREFIX)) return undefined
+  const delimiter = blob.indexOf(":", CLAIM_PREFIX.length)
+  return delimiter === -1 ? undefined : blob.slice(delimiter + 1) || undefined
+}
 
 /** What `readErrorPolicy` does when a distributed read throws. */
 export type StoreReadErrorPolicy = "open" | "closed"
@@ -16,6 +33,10 @@ export interface IdempotencyClaim<T = unknown> {
   acquired: boolean
   /** When `acquired` is false, the already-finished result if one exists yet. */
   existing?: T
+  /** Ownership token to supply to the conditional commit and release operations. */
+  token?: string
+  /** Fingerprint of a currently held claim. */
+  fingerprint?: string
 }
 
 /** What goes into a store: the response plus the fingerprint of the payload it answered. */
@@ -36,7 +57,9 @@ export interface IdempotencyStore<T = unknown> {
   get(key: string): T | undefined | Promise<T | undefined>
   set(key: string, value: T): void | Promise<void>
   /** Atomically reserve `key` for execution; single winner gets `{ acquired: true }`. Optional. */
-  claim?(key: string, opts?: { ttlMs?: number }): Promise<IdempotencyClaim<T>>
+  claim?(key: string, opts?: { ttlMs?: number; fingerprint?: string }): Promise<IdempotencyClaim<T>>
+  commitClaim?(key: string, token: string, value: T): Promise<boolean>
+  releaseClaim?(key: string, token: string): Promise<boolean>
   /** Poll until a real (non-sentinel) result is stored or the deadline passes. */
   awaitResult?(key: string, opts?: { timeoutMs?: number; pollMs?: number }): Promise<T | undefined>
   delete?(key: string): void | Promise<void>
@@ -55,7 +78,20 @@ export interface IdempotencyRedisLike {
   get(key: string): Promise<string | null>
   set(key: string, value: string, options: { ttlMs: number; ifNotExists?: boolean }): Promise<"OK" | null | string>
   del?(key: string): Promise<number>
+  /** Required for fenced claims. Execute the script atomically on the storage key. */
+  eval?(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>
 }
+
+const COMMIT_CLAIM = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return 1
+`
+
+const RELEASE_CLAIM = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call("DEL", KEYS[1])
+`
 
 export interface RedisIdempotencyStoreOptions extends IdempotencyOptions {
   client: IdempotencyRedisLike
@@ -97,8 +133,8 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     this.ttlMs = opts.ttlMs ?? 5 * 60_000
     this.claimTtlMs = opts.claimTtlMs ?? this.ttlMs
     this.keyPrefix = opts.keyPrefix ?? "nevo:idem:"
-    this.encode = opts.encode ?? ((v) => JSON.stringify(v))
-    this.decode = (opts.decode as <U>(blob: string) => U) ?? (<U>(blob: string) => JSON.parse(blob) as U)
+    this.encode = opts.encode ?? stringifyWithBigInt
+    this.decode = opts.decode ?? parseWithBigInt
     this.client = opts.client
     this.readErrorPolicy = opts.readErrorPolicy ?? "open"
     // Default the claim to fail-closed: an "open" claim on a down store would
@@ -132,7 +168,11 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
   /** Read the stored value, treating the in-progress sentinel as absent. Warms L1. */
   private async readReal(key: string): Promise<T | undefined> {
     const v = await this.client.get(this.k(key))
-    if (v == null || v === IDEMPOTENCY_IN_PROGRESS) return undefined
+    return this.cacheResult(key, v)
+  }
+
+  private cacheResult(key: string, v: string | null): T | undefined {
+    if (v == null || isIdempotencyClaim(v)) return undefined
     try {
       const decoded = this.decode<T>(v)
       this.l1.set(key, decoded)
@@ -147,7 +187,7 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     if (this.l1.has(key)) return true
     try {
       const v = await this.client.get(this.k(key))
-      if (v == null || v === IDEMPOTENCY_IN_PROGRESS) return false
+      if (v == null || isIdempotencyClaim(v)) return false
       try {
         this.l1.set(key, this.decode<T>(v))
       } catch (decodeErr) {
@@ -174,25 +214,45 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
   }
 
   /** Atomic claim (`SET NX PX`): single winner gets `{ acquired: true }`; losers get the finished result if present. */
-  async claim(key: string, opts?: { ttlMs?: number }): Promise<IdempotencyClaim<T>> {
+  async claim(key: string, opts?: { ttlMs?: number; fingerprint?: string }): Promise<IdempotencyClaim<T>> {
     if (!this.enabled) return { acquired: true }
     // A finished result already cached locally — no need to claim.
     const local = this.l1.get(key)
     if (local !== undefined) return { acquired: false, existing: local }
+    if (!this.client.eval) throw new Error("RedisIdempotencyStore: client.eval is required for atomic idempotency claims")
     const ttlMs = opts?.ttlMs ?? this.claimTtlMs
+    const token = idempotencyClaimToken(opts?.fingerprint)
     try {
-      const res = await this.client.set(this.k(key), IDEMPOTENCY_IN_PROGRESS, { ttlMs, ifNotExists: true })
-      if (res === "OK") return { acquired: true }
+      const res = await this.client.set(this.k(key), token, { ttlMs, ifNotExists: true })
+      if (res === "OK") return { acquired: true, token }
     } catch (err) {
       return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: true }, this.claimErrorPolicy)
     }
     // Lost the race: something is already there. Surface a finished result if present.
     try {
-      const existing = await this.readReal(key)
-      return { acquired: false, existing }
+      const blob = await this.client.get(this.k(key))
+      if (blob !== null && isIdempotencyClaim(blob)) {
+        return { acquired: false, fingerprint: idempotencyClaimFingerprint(blob) }
+      }
+      return { acquired: false, existing: this.cacheResult(key, blob) }
     } catch (err) {
       return this.onReadError<IdempotencyClaim<T>>("claim", err, { acquired: false }, this.claimErrorPolicy)
     }
+  }
+
+  private async evaluateClaim(script: string, key: string, args: string[]): Promise<boolean> {
+    if (!this.client.eval) throw new Error("RedisIdempotencyStore: client.eval is required for atomic idempotency claims")
+    return (await this.client.eval(script, { keys: [this.k(key)], arguments: args })) === 1
+  }
+
+  async commitClaim(key: string, token: string, value: T): Promise<boolean> {
+    if (!(await this.evaluateClaim(COMMIT_CLAIM, key, [token, this.encode(value), String(this.ttlMs)]))) return false
+    this.l1.set(key, value)
+    return true
+  }
+
+  async releaseClaim(key: string, token: string): Promise<boolean> {
+    return this.evaluateClaim(RELEASE_CLAIM, key, [token])
   }
 
   /** Poll for a finished result (skipping the in-progress sentinel) until the deadline. */
@@ -219,7 +279,7 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     if (!this.enabled) return
     this.l1.set(key, value)
     try {
-      // Overwrite (no NX): the claimer replaces its own in-progress sentinel with the result.
+      // Unconditional writes are available for standalone cache use. Use commitClaim for reservations.
       await this.client.set(this.k(key), this.encode(value), { ttlMs: this.ttlMs })
     } catch (err) {
       this.metrics.incCounter(NEVO_METRIC_NAMES.storeErrors, { store: "idempotency", op: "set", policy: this.readErrorPolicy })

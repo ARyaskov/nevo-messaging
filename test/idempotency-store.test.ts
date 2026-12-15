@@ -1,34 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { RedisIdempotencyStore, type IdempotencyRedisLike } from "../src/common/idempotency-store"
-
-function fakeRedis(): IdempotencyRedisLike & { storage: Map<string, string>; getCalls: number; setCalls: number } {
-  const storage = new Map<string, string>()
-  let getCalls = 0
-  let setCalls = 0
-  return {
-    storage,
-    get getCalls() {
-      return getCalls
-    },
-    get setCalls() {
-      return setCalls
-    },
-    async get(key: string) {
-      getCalls++
-      return storage.get(key) ?? null
-    },
-    async set(key, value, opts) {
-      setCalls++
-      if (opts.ifNotExists && storage.has(key)) return null
-      storage.set(key, value)
-      return "OK"
-    },
-    async del(key) {
-      return storage.delete(key) ? 1 : 0
-    }
-  } as any
-}
+import { fakeIdempotencyRedis as fakeRedis, redisClaimEval } from "./helpers/fake-idempotency-redis"
 
 test("RedisIdempotencyStore set + get round-trips through fake redis", async () => {
   const redis = fakeRedis()
@@ -66,30 +39,42 @@ test("claim acquires once; second claim sees in-progress, then the committed res
   const store = new RedisIdempotencyStore<{ n: number }>({ client: fakeRedis(), enabled: true, ttlMs: 60_000 })
   const c1 = await store.claim("k")
   assert.equal(c1.acquired, true)
+  assert.ok(c1.token)
   // While the sentinel is held: not acquired, and no real result yet.
   const c2 = await store.claim("k")
   assert.equal(c2.acquired, false)
   assert.equal(c2.existing, undefined)
   // The winner commits — overwriting its own sentinel.
-  await store.set("k", { n: 7 })
+  assert.equal(await store.commitClaim("k", c1.token, { n: 7 }), true)
   const c3 = await store.claim("k")
   assert.equal(c3.acquired, false)
   assert.deepEqual(c3.existing, { n: 7 })
 })
 
-test("set overwrites the in-progress sentinel (no NX strand)", async () => {
-  const store = new RedisIdempotencyStore<number>({ client: fakeRedis(), enabled: true, ttlMs: 60_000 })
-  await store.claim("k") // writes the sentinel with SET NX
-  await store.set("k", 5) // must replace it even though the key already exists
-  assert.equal(await store.get("k"), 5)
+test("an expired Redis owner cannot overwrite or delete a successor's claim", async () => {
+  const client = fakeRedis()
+  const stale = new RedisIdempotencyStore<bigint>({ client })
+  const active = new RedisIdempotencyStore<bigint>({ client })
+  const before = await stale.claim("k")
+  assert.ok(before.token)
+  client.storage.clear() // Simulate Redis expiring the reservation while the handler is still active.
+  const after = await active.claim("k", { fingerprint: "replacement" })
+  assert.ok(after.token)
+  assert.equal(await stale.releaseClaim("k", before.token), false)
+  assert.equal(await stale.commitClaim("k", before.token, 1n), false)
+  assert.equal((await stale.claim("k")).fingerprint, "replacement")
+  assert.equal(await active.commitClaim("k", after.token, 2n), true)
+  assert.equal(await stale.get("k"), 2n)
 })
 
 test("awaitResult resolves once a peer commits the real result", async () => {
   const store = new RedisIdempotencyStore<number>({ client: fakeRedis(), enabled: true, ttlMs: 60_000 })
-  await store.claim("k") // in-progress sentinel
+  const claim = await store.claim("k")
+  const token = claim.token
+  assert.ok(token)
   const waiter = store.awaitResult("k", { timeoutMs: 1_000, pollMs: 5 })
   setTimeout(() => {
-    void store.set("k", 99)
+    void store.commitClaim("k", token, 99)
   }, 20)
   assert.equal(await waiter, 99)
 })
@@ -126,7 +111,8 @@ test("readErrorPolicy=open claim falls open to acquired (execute) when the store
     },
     async set() {
       throw new Error("ECONNREFUSED")
-    }
+    },
+    eval: redisClaimEval(new Map())
   }
   const open = new RedisIdempotencyStore({ client: boom, enabled: true, readErrorPolicy: "open" })
   const c = await open.claim("k")
@@ -140,10 +126,19 @@ test("claim fails closed by default when the store is down", async () => {
     },
     async set() {
       throw new Error("ECONNREFUSED")
-    }
+    },
+    eval: redisClaimEval(new Map())
   }
   // No explicit policy: a down store must not silently disable dedup by
   // handing { acquired: true } to every caller.
   const store = new RedisIdempotencyStore({ client: boom, enabled: true })
   await assert.rejects(() => store.claim("k"), /ECONNREFUSED/)
+})
+
+test("a Redis adapter without eval can cache reads but cannot acquire a reservation", async () => {
+  const fake = fakeRedis()
+  const client = { get: fake.get, set: fake.set }
+  const store = new RedisIdempotencyStore({ client })
+  await assert.rejects(() => store.claim("k"), /client\.eval is required/)
+  assert.equal(fake.storage.size, 0)
 })

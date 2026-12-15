@@ -8,9 +8,9 @@ This makes safe retries possible.
 
 ```ts
 interface IdempotencyOptions {
-  enabled?: boolean // default: false
+  enabled?: boolean // default: true
   maxEntries?: number // LRU cap, default: 10000
-  ttlMs?: number // entry TTL, default: 60000
+  ttlMs?: number // entry TTL, default: 300000
 }
 
 class LruIdempotencyCache<T = unknown> {
@@ -44,10 +44,7 @@ createNevoNatsClient(["PAYMENT"], {
 await this.query("payment", "card.charge", { userId, amount }, { idempotencyKey: `charge-${orderId}` })
 ```
 
-When the server receives this envelope:
-
-- If `idempotencyKey` is present and the cache has it → return cached result (no handler invocation)
-- Otherwise → run the handler, cache the result on success, return it
+On a cache hit the server returns the completed response. On a miss the server first reserves the key. An identical request that finds the key reserved waits briefly for the response.
 
 The key is propagated end-to-end:
 
@@ -60,18 +57,13 @@ Only successful replies. Errors are not cached — a retry after an error retrie
 
 ## Key derivation
 
-There is no automatic key derivation in the framework. Either:
-
-- Pass `idempotencyKey` explicitly per call, or
-- Build a small helper on top that hashes `(method, params)` and uses that as the key
-
-The latter is dangerous on parameters that contain timestamps or nonces — be explicit.
+Pass a stable `idempotencyKey` when retries can come from multiple client calls or processes. The client also uses a generated key for automatic retries within a single `query()` call.
 
 ## Server-side dedupe and the request lifecycle
 
-The cache is checked on the server before the handler runs, on **both** the live signal-router path (`@NatsSignalRouter`/`@KafkaSignalRouter`/…) and `BaseMessageController`. The effective key is `meta.idempotencyKey` when the client stamped one, otherwise the envelope `uuid` — so timeout-retries (which carry a fresh `uuid` but the same `idempotencyKey`) collapse to a single execution.
+The cache is checked on the server before the handler runs, on **both** the live signal-router path (`@NatsSignalRouter`/`@KafkaSignalRouter`/…) and `BaseMessageController`. Only envelopes with `meta.idempotencyKey` enter server-side deduplication. Each transport attempt can have a fresh message UUID while sharing the same idempotency key.
 
-The stored key is scoped by **caller identity, tenant and target method** (version folded into the method, mirroring the server-side key), so reusing one key against two different methods, tenants or versions can't hand you the other call's response.
+The key includes **caller identity, target service, tenant and versioned method**. Replicas of one target must use the same service name. Distinct services can safely share the store under one prefix.
 
 ### Same key, different payload
 
@@ -87,15 +79,21 @@ Returning the first request's response would be worse: a client retrying a 5000-
 
 The original entry is untouched by a conflict, so a genuine retry — same key, same payload — still replays it.
 
-The fingerprint is computed only when the client supplied `meta.idempotencyKey`. Without one the envelope `uuid` keys the entry, and a uuid is unique per message, so nothing can collide and no serialization cost is paid.
+The fingerprint comes from the request parameters. Built-in distributed stores keep it on both the reservation and the completed response, so they can reject conflicting payloads during execution.
 
 Stored entries are `IdempotencyEnvelope` values (`{ f: fingerprint, v: response }`). A distributed store is therefore typed `IdempotencyStore<IdempotencyEnvelope<MessageResponse>>`.
 
-Dedupe is **claim-before-execute**, not check-then-act: the first caller atomically reserves the key (`SET NX` against the distributed store, plus an in-process leader election), runs the handler, then overwrites the reservation with the result. Concurrent duplicates — in the same process or across replicas — await the winner's result instead of re-running, so two handlers no longer both run under a race. The distributed write is awaited before the response is acked, closing the window where a peer re-executes before the result lands. On error / early-return the claim is released so a retry can re-execute.
+Both built-in stores reserve keys atomically and check their owner token before storing a reply or releasing a failed reservation. The runtime waits for distributed storage before returning success and publishing the result to local followers. A duplicate that times out waiting receives a retryable `SERVICE_UNAVAILABLE`. A later retry may acquire an expired reservation.
+
+A failed or indeterminate completion write returns retryable `SERVICE_UNAVAILABLE` and leaves the reservation to expire if it is still present. The handler may already have applied its effects. Set the claim TTL above normal execution time. For effects that must survive process pauses, backend failure, or an expired reservation, use a transactional business key or an idempotent external API.
+
+### Upgrading a shared store
+
+The new server key includes the target service and a version marker. Old cache entries expire under their existing TTL and new replicas use the new keys. Coordinate the upgrade across replicas when clients can replay active requests. Use a business key to protect operations whose duplicate protection must survive the upgrade. Redis client wrappers must expose `eval` for the atomic commit and release scripts.
 
 ## Interaction with hedging
 
-The idempotency cache makes [hedging](./hedging.md) safe. Pass the same `idempotencyKey` to every hedged copy and only one handler invocation will run on the peer.
+Share the same `idempotencyKey` across [hedged calls](./hedging.md). For several replicas, configure one shared store. A hedged attempt can return a retryable pending response while the first attempt owns the key.
 
 ## Memory
 
@@ -113,9 +111,14 @@ interface IdempotencyStore<T = unknown> {
   has(key: string): boolean | Promise<boolean>
   get(key: string): T | undefined | Promise<T | undefined>
   set(key: string, value: T): void | Promise<void>
-  // Claim-before-execute primitives (optional — stores without them fall back to
-  // the racy check-then-act get/set):
-  claim?(key: string, opts?: { ttlMs?: number }): Promise<{ acquired: boolean; existing?: T }>
+  claim?(key: string, opts?: { ttlMs?: number; fingerprint?: string }): Promise<{
+    acquired: boolean
+    token?: string
+    existing?: T
+    fingerprint?: string
+  }>
+  commitClaim?(key: string, token: string, value: T): Promise<boolean>
+  releaseClaim?(key: string, token: string): Promise<boolean>
   awaitResult?(key: string, opts?: { timeoutMs?: number; pollMs?: number }): Promise<T | undefined>
   delete?(key: string): void | Promise<void>
 }
@@ -139,6 +142,9 @@ const client: IdempotencyRedisLike = {
   },
   async del(key) {
     return ioredis.del(key)
+  },
+  async eval(script, { keys, arguments: args }) {
+    return ioredis.eval(script, keys.length, ...keys, ...args)
   }
 }
 
@@ -174,12 +180,10 @@ createNatsMicroservice({
 })
 ```
 
-Behavioural notes:
-
-- The store keeps an internal in-process L1 LRU (default `maxEntries: 1024`, TTL = `min(ttlMs, 60s)`) so repeated lookups on the same replica are sub-millisecond and don't round-trip to Redis.
-- Reads are read-through: L1 miss → `client.get` → warm L1 → return (the in-progress sentinel written by `claim()` is treated as absent).
-- Writes are write-through and **awaited**: `set()` updates L1 immediately, then overwrites the Redis key with `PX <ttlMs>` (no `NX` — it must replace the claimer's own in-progress sentinel; cross-replica races are prevented by the atomic `claim()`, not by the result write).
-- Read failures emit a high-severity metric (`nevo_messaging_store_errors_total`) and an error log, then follow `readErrorPolicy`: `"open"` (default) treats the failure as a miss and proceeds (at-least-once; may re-execute), `"closed"` rethrows so the caller fails the request rather than risk a duplicate. Write failures stay soft — the L1 absorbed the entry.
+- Reads warm an in-process L1 cache. A held reservation has no completed result.
+- `claim` uses `SET NX PX`. Both `commitClaim` and `releaseClaim` compare the owner token inside a Redis script.
+- Claim failures are fail-closed by default. Explicit `claimErrorPolicy: "open"` permits local execution during an outage. An explicitly configured `readErrorPolicy` also applies to claims unless `claimErrorPolicy` overrides it.
+- The default serialization preserves `BigInt` results. Custom encoders must reserve the `nevo:idem:claim:` prefix for internal claim markers.
 
 ### etcd adapter (v3.6.12)
 
@@ -212,10 +216,10 @@ export class AppModule {}
 
 Install the peer-optional client with `npm install etcd3`.
 
-The adapter uses the etcd v3 transaction and lease APIs supported by etcd 3.6.12:
+The adapter uses etcd v3 transactions and leases.
 
-- `CreateRevision == 0` is compared atomically before writing the in-progress sentinel, so only one pod wins a claim.
-- Claims and completed values are attached to server-side leases with keepalive disabled. Expiration therefore follows the etcd cluster's clock, not pod clocks.
+- The transaction compares the create revision with zero before writing a reservation. Completion and release compare the stored token with the owner token.
+- Claims and completed values are attached to server-side leases with keepalive disabled. Expiration follows the etcd cluster's clock.
 - Losing claimers revoke their unused lease and poll for the winner's completed value.
 - An in-process L1 LRU avoids an etcd round-trip for repeat hits on the same pod.
 - `readErrorPolicy` has the same fail-open/fail-closed semantics as the Redis adapter.
@@ -224,11 +228,11 @@ Use a dedicated key prefix and an etcd role limited to read/write/delete within 
 
 ### Implementing your own store (Memcached, Dynamo, …)
 
-The shape is intentionally narrow. Any backend that supports a TTL'd `get/set` is enough. The store implementation can return Promises freely; the controller awaits transparently.
+A TTL-based `get` and `set` support read-through caching. To coordinate execution, implement atomic `claim`, `commitClaim` and `releaseClaim`. The owner token must change whenever a reservation is acquired. Commit and release must compare that token in the same atomic operation as the write or deletion. Older adapters without these methods provide weaker guarantees.
 
 ## What is _still_ not provided
 
-- **No autoKey config** — you provide the key explicitly.
+- **No autoKey config** for deduplicating separate calls. Pass a logical operation key explicitly.
 - **No `cacheErrors` option** — only successful results are cached.
 
 ## See also

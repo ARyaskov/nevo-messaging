@@ -2,7 +2,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createSignalRouterDecorator, bindSignalRouterForTesting } from "../src/signal-router.utils"
 import { addSignalMetadata } from "../src/signal.decorator"
-import { RedisIdempotencyStore, type IdempotencyRedisLike } from "../src/common/idempotency-store"
+import { RedisIdempotencyStore } from "../src/common/idempotency-store"
+import { fakeIdempotencyRedis as fakeRedis } from "./helpers/fake-idempotency-redis"
 import { ClientRuntime } from "../src/common/client-runtime"
 import { JsonCodec } from "../src/common/codec"
 import { MessagingError } from "../src/common/errors"
@@ -10,28 +11,6 @@ import { ErrorCode } from "../src/common/error-code"
 import { AuditLog, InMemoryAuditSink } from "../src/common/audit-log"
 import { TenantPolicyRegistry, setTenantPolicyRegistry, getTenantPolicyRegistry } from "../src/common/tenant-policy"
 import type { MessageResponse } from "../src/common/types"
-
-// ---------------------------------------------------------------------------
-// A single-process, atomic fake Redis — `SET ... NX` is honoured, which is all
-// the claim machinery needs. Shared across instances to simulate replicas.
-// ---------------------------------------------------------------------------
-function fakeRedis(): IdempotencyRedisLike & { storage: Map<string, string> } {
-  const storage = new Map<string, string>()
-  return {
-    storage,
-    async get(key) {
-      return storage.get(key) ?? null
-    },
-    async set(key, value, opts) {
-      if (opts.ifNotExists && storage.has(key)) return null
-      storage.set(key, value)
-      return "OK"
-    },
-    async del(key) {
-      return storage.delete(key) ? 1 : 0
-    }
-  } as IdempotencyRedisLike & { storage: Map<string, string> }
-}
 
 /** Build a `handleSignalMessage`-style entrypoint wired to a service instance. */
 function buildRouter(serviceType: any, serviceInstance: any, signalName: string, methodName: string, options?: Record<string, unknown>) {
@@ -165,6 +144,61 @@ test("signal-router: wire-level idempotency key dedups across two simulated repl
   assert.equal((r2.params.result as any).handledBy, "A", "replica B returned replica A's cached result")
 })
 
+test("signal-router returns a retryable pending outcome while a second replica is still running", async () => {
+  const started = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  let calls = 0
+  class Svc {
+    constructor(private readonly hold: boolean) {}
+    async run() {
+      calls++
+      if (this.hold) {
+        started.resolve()
+        await finish.promise
+      }
+      return { total: 9007199254740993n }
+    }
+  }
+  const shared = fakeRedis()
+  const storeA = new RedisIdempotencyStore<MessageResponse>({ client: shared })
+  const storeB = new RedisIdempotencyStore<MessageResponse>({ client: shared })
+  const awaitResult = storeB.awaitResult.bind(storeB)
+  storeB.awaitResult = (key) => awaitResult(key, { timeoutMs: 10, pollMs: 5 })
+  const a = buildRouter(Svc, new Svc(true), "echo.run", "run", { idempotencyStore: storeA })
+  const b = buildRouter(Svc, new Svc(false), "echo.run", "run", { idempotencyStore: storeB })
+  const msg = (uuid: string, order = 12) => ({ method: "echo.run", uuid, params: { order }, meta: { idempotencyKey: "shared" } })
+  const first = a(msg("first"))
+  await Promise.race([started.promise, first.then(() => assert.fail("leader returned before entering the handler"))])
+  try {
+    const pending = await b(msg("second"))
+    assert.equal(pending.params.error?.code, ErrorCode.SERVICE_UNAVAILABLE)
+    assert.equal(pending.params.error?.details?.retryable, true)
+    const conflict = await b(msg("conflict", 13))
+    assert.equal(conflict.params.error?.code, ErrorCode.IDEMPOTENCY_KEY_CONFLICT)
+    assert.equal(calls, 1)
+  } finally {
+    finish.resolve()
+  }
+  const result = await first
+  assert.deepEqual((await b(msg("retry"))).params.result, result.params.result)
+  assert.equal(calls, 1)
+})
+
+test("signal-router namespaces shared-store reservations by the target service", async () => {
+  const store = new RedisIdempotencyStore<MessageResponse>({ client: fakeRedis() })
+  class Svc {
+    constructor(private readonly value: number) {}
+    run() {
+      return this.value
+    }
+  }
+  const a = buildRouter(Svc, new Svc(1), "echo.run", "run", { idempotencyStore: store, serviceName: "target-a" })
+  const b = buildRouter(Svc, new Svc(2), "echo.run", "run", { idempotencyStore: store, serviceName: "target-b" })
+  const msg = { method: "echo.run", uuid: "id", params: {}, meta: { idempotencyKey: "key" } }
+  assert.equal((await a(msg)).params.result, 1)
+  assert.equal((await b(msg)).params.result, 2)
+})
+
 test("signal-router: one key reused for a different payload is rejected, not replayed", async () => {
   let calls = 0
   class Svc {
@@ -195,8 +229,7 @@ test("signal-router: without a caller-supplied key, differing payloads never con
   }
   const handle = buildRouter(Svc, new Svc(), "echo.run", "run")
 
-  // No meta.idempotencyKey: the envelope uuid keys the entry and is unique per
-  // message, so no fingerprint is computed and nothing can collide.
+  // Without a key, the router skips fingerprinting and deduplication.
   const a = await handle({ method: "echo.run", params: { n: 1 }, uuid: "u1", meta: {} })
   const b = await handle({ method: "echo.run", params: { n: 2 }, uuid: "u2", meta: {} })
   assert.deepEqual(a.params.result, { n: 1 })
@@ -237,7 +270,7 @@ test("signal-router: distinct idempotency keys do NOT dedup", async () => {
 })
 
 test("client retry dedups server-side through the auto-generated wire key (response loss)", async () => {
-  // The client always stamps meta.idempotencyKey (auto uuidv7, stable across
+  // The default client stamps meta.idempotencyKey (auto uuidv7, stable across
   // retry attempts), so the server lease is load-bearing on the normal path:
   // a response lost after execution must not re-run the handler.
   let handlerCalls = 0

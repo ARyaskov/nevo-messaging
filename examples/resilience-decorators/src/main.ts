@@ -75,6 +75,9 @@ function buildRedisIdempotency() {
     },
     async del(key) {
       return ioredis.del(key)
+    },
+    async eval(script, { keys, arguments: args }) {
+      return ioredis.eval(script, keys.length, ...keys, ...args)
     }
   }
   return new RedisIdempotencyStore({
