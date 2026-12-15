@@ -30,7 +30,7 @@ import { RateLimiter, resolveRateLimiter, RateLimiterOptions } from "./common/ra
 import { NEVO_CONTRACT_METHOD, CONTRACT_PROTOCOL_VERSION, describeMethod, ContractMethodDescriptor } from "./common/contract"
 import { NEVO_HEALTH_METHOD, NEVO_LIVENESS_METHOD, NEVO_READINESS_METHOD, HealthRegistry } from "./common/health"
 import { getDevToolsBus, DevToolsBus } from "./common/devtools"
-import { getDevToolsRegistry, describeMethodsFromSignals } from "./common/devtools-registry"
+import { getDevToolsRegistry, describeMethodsFromSignals, type DevToolsRegistry } from "./common/devtools-registry"
 import {
   getMethodRateLimit,
   getMethodCacheable,
@@ -68,6 +68,7 @@ export interface NevoRuntimeOptions {
   rateLimit?: RateLimiterOptions | RateLimiter
   health?: HealthRegistry
   devtools?: DevToolsBus | boolean
+  devtoolsRegistry?: DevToolsRegistry
   validateResults?: boolean
   disableBuiltinHandlers?: boolean
 }
@@ -249,7 +250,7 @@ export class RouterRuntime {
     const liveAccessControl: AccessControlConfig = { ...(options.accessControl ?? {}) }
 
     try {
-      getDevToolsRegistry().registerService({
+      ;(options.devtoolsRegistry ?? getDevToolsRegistry()).registerService({
         serviceName: this.serviceName,
         instanceId: options.instanceId,
         transport: undefined,
@@ -548,11 +549,13 @@ export class RouterRuntime {
   }
 }
 
-// On globalThis so a re-import shares one registry.
+// Class-only bindings support standalone consumers. Nest owns its own scope.
 type RouterClass = abstract new (...args: any[]) => unknown
 
-const routers: Map<RouterClass, RouterRuntime> = ((globalThis as any).__nevoRouterRuntimes ??= new Map())
-
+export const NEVO_ROUTER_SCOPE = Symbol.for("nevo:routerScope")
+export type RouterScope = Map<RouterClass, RouterRuntime>
+const standalone: RouterScope = new Map()
+const scopes = new Set<RouterScope>()
 export function getRouterClassMetadata(target: any): RouterClassMetadata | undefined {
   return (Reflect as any).getOwnMetadata?.(NEVO_ROUTER_METADATA, target) ?? Reflect.getMetadata(NEVO_ROUTER_METADATA, target)
 }
@@ -561,7 +564,7 @@ export function setRouterClassMetadata(target: any, meta: RouterClassMetadata): 
   Reflect.defineMetadata(NEVO_ROUTER_METADATA, meta, target)
 }
 
-export function bindNevoRouter(target: any, options: NevoRuntimeOptions): RouterRuntime {
+export function bindNevoRouter(target: any, options: NevoRuntimeOptions, routers: RouterScope = standalone): RouterRuntime {
   const classMeta = getRouterClassMetadata(target)
   if (!classMeta) {
     throw new Error(
@@ -573,15 +576,28 @@ export function bindNevoRouter(target: any, options: NevoRuntimeOptions): Router
   if (existing) return existing
   const runtime = new RouterRuntime(target, classMeta, options)
   routers.set(target, runtime)
+  scopes.add(routers)
   return runtime
 }
 
 export function tryGetRouterRuntime(target: any): RouterRuntime | undefined {
-  return routers.get(target)
+  if (typeof target !== "function") {
+    const scope = target[NEVO_ROUTER_SCOPE] as RouterScope | undefined
+    return (scope ?? standalone).get(target.constructor)
+  }
+  // Class lookup is only meaningful for a unique binding.
+  let match: RouterRuntime | undefined
+  for (const scope of scopes) {
+    const candidate = scope.get(target)
+    if (!candidate) continue
+    if (match) return undefined
+    match = candidate
+  }
+  return match
 }
 
 export function getRouterRuntime(target: any): RouterRuntime {
-  const runtime = routers.get(target)
+  const runtime = tryGetRouterRuntime(target)
   if (!runtime) {
     throw new Error(
       `Nevo router for ${target?.name ?? "controller"} is not initialised. ` +
@@ -592,8 +608,9 @@ export function getRouterRuntime(target: any): RouterRuntime {
 }
 
 export async function resetNevoRouters(): Promise<void> {
-  const all = [...routers.values()]
-  routers.clear()
+  const all = [...scopes].flatMap((scope) => [...scope.values()])
+  for (const scope of scopes) scope.clear()
+  scopes.clear()
   for (const runtime of all) {
     try {
       await runtime.dispose()
@@ -601,9 +618,10 @@ export async function resetNevoRouters(): Promise<void> {
   }
 }
 
-export async function disposeNevoRouter(target: any): Promise<void> {
+export async function disposeNevoRouter(target: any, routers: RouterScope = standalone): Promise<void> {
   const runtime = routers.get(target)
   if (!runtime) return
   routers.delete(target)
+  if (!routers.size) scopes.delete(routers)
   await runtime.dispose()
 }

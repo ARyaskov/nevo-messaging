@@ -1,6 +1,13 @@
 import { DynamicModule, Global, Inject, Module, OnApplicationShutdown, OnModuleInit, Optional, Provider, Type } from "@nestjs/common"
 import { DiscoveryModule, DiscoveryService } from "@nestjs/core"
-import { bindNevoRouter, disposeNevoRouter, getRouterClassMetadata, type NevoRuntimeOptions } from "./router-runtime"
+import {
+  bindNevoRouter,
+  disposeNevoRouter,
+  getRouterClassMetadata,
+  type NevoRuntimeOptions,
+  NEVO_ROUTER_SCOPE,
+  type RouterScope
+} from "./router-runtime"
 import { getDefaultLogger } from "./common/logger"
 
 export const NEVO_RUNTIME_OPTIONS = "NEVO_RUNTIME_OPTIONS"
@@ -32,6 +39,7 @@ export class NevoModule implements OnModuleInit, OnApplicationShutdown {
   private readonly bound: Type<any>[] = []
 
   constructor(
+    @Inject(NEVO_ROUTER_SCOPE) private readonly scope: RouterScope,
     @Inject(DiscoveryService) private readonly discovery: DiscoveryService,
     @Inject(NEVO_RUNTIME_OPTIONS) private readonly rootOptions: NevoRuntimeOptions,
     @Optional() @Inject(NEVO_FEATURE_OPTIONS) private readonly featureOptions?: NevoRuntimeOptions
@@ -40,8 +48,11 @@ export class NevoModule implements OnModuleInit, OnApplicationShutdown {
   static forRoot(options: NevoRuntimeOptions = {}): DynamicModule {
     return {
       module: NevoModule,
-      providers: [{ provide: NEVO_RUNTIME_OPTIONS, useValue: options }],
-      exports: [NEVO_RUNTIME_OPTIONS]
+      providers: [
+        { provide: NEVO_ROUTER_SCOPE, useFactory: () => new Map() },
+        { provide: NEVO_RUNTIME_OPTIONS, useValue: options }
+      ],
+      exports: [NEVO_RUNTIME_OPTIONS, NEVO_ROUTER_SCOPE]
     }
   }
 
@@ -50,13 +61,14 @@ export class NevoModule implements OnModuleInit, OnApplicationShutdown {
       module: NevoModule,
       imports: async.imports ?? [],
       providers: [
+        { provide: NEVO_ROUTER_SCOPE, useFactory: () => new Map() },
         {
           provide: NEVO_RUNTIME_OPTIONS,
           inject: async.inject ?? [],
           useFactory: async.useFactory
         }
       ],
-      exports: [NEVO_RUNTIME_OPTIONS]
+      exports: [NEVO_RUNTIME_OPTIONS, NEVO_ROUTER_SCOPE]
     }
   }
 
@@ -83,7 +95,7 @@ export class NevoModule implements OnModuleInit, OnApplicationShutdown {
       if (!ctor || typeof ctor !== "function") continue
       if (!getRouterClassMetadata(ctor)) continue
       const options = mergeRuntimeOptions(this.rootOptions, this.featureOptions, this.featureOverrideFor(wrapper))
-      const runtime = bindNevoRouter(ctor, options)
+      const runtime = bindNevoRouter(ctor, options, this.scope)
       this.bound.push(ctor)
       baseLogger.debug({ event: "nevo.router_bound", controller: ctor.name, service: runtime.serviceName, topic: runtime.eventPattern })
     }
@@ -97,7 +109,7 @@ export class NevoModule implements OnModuleInit, OnApplicationShutdown {
   }
 
   async onApplicationShutdown(): Promise<void> {
-    for (const ctor of this.bound) await disposeNevoRouter(ctor)
+    for (const ctor of this.bound) await disposeNevoRouter(ctor, this.scope)
     this.bound.length = 0
   }
 }

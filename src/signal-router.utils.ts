@@ -1,9 +1,10 @@
-import { Type } from "@nestjs/common"
+import { Type, Optional, Inject } from "@nestjs/common"
 import { ErrorCode } from "./common"
 import type { MessageMeta } from "./common/types"
 import { matchesFilter } from "./common/subscription-filters"
 import { parseMethod, DEFAULT_METHOD_VERSION } from "./common/version"
 import {
+  NEVO_ROUTER_SCOPE,
   bindNevoRouter,
   deriveServiceName,
   findPropertyByType,
@@ -57,8 +58,10 @@ export function createSignalRouterDecorator(
       extract: messageExtractor
     })
 
+    Optional()(target.prototype, NEVO_ROUTER_SCOPE)
+    Inject(NEVO_ROUTER_SCOPE)(target.prototype, NEVO_ROUTER_SCOPE)
     target.prototype[HANDLER_NAME] = async function (data: any) {
-      return getRouterRuntime(this.constructor).handle(this, data)
+      return getRouterRuntime(this).handle(this, data)
     }
 
     registerHandler(target, eventPattern, HANDLER_NAME)

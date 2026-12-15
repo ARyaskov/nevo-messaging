@@ -217,3 +217,26 @@ test("two controllers in one app each get their own runtime", async () => {
     await app.close()
   }
 })
+
+test("two applications can share a controller class and shut down independently", async () => {
+  const Shared = makeController()
+  const start = (instanceId: string) => {
+    @Module({ imports: [NevoModule.forRoot({ ...QUIET, instanceId })], controllers: [Shared] })
+    class App {}
+    return bootstrap(App)
+  }
+  const a = await start("first")
+  const b = await start("second")
+  const id = async (app: any) =>
+    (await app.get(Shared).handleSignalMessage({ method: "nevo.contract", uuid: "id", params: {} })).params.result.instanceId
+  try {
+    assert.equal(await id(a), "first")
+    assert.equal(await id(b), "second")
+    assert.equal(tryGetRouterRuntime(Shared), undefined)
+    await a.close()
+    assert.equal(await id(b), "second")
+    assert.ok(tryGetRouterRuntime(Shared))
+  } finally {
+    await b.close()
+  }
+})

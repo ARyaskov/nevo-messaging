@@ -90,7 +90,7 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
       target.prototype.onModuleInit = async function () {
         await originalOnModuleInit.call(this)
 
-        const runtime = getRouterRuntime(this.constructor)
+        const runtime = getRouterRuntime(this)
         const logger = runtime.logger
         const dlq = runtime.dlq
         const maxPayloadBytes = runtime.maxPayloadBytes
