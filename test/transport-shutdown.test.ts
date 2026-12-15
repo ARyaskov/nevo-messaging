@@ -126,7 +126,7 @@ test("HTTP/2 closing waits for an accepted request that still needs a session", 
   assert.deepEqual(closed, [1, 2])
 })
 
-test("NATS client and router finish active work before draining a shared connection", { timeout: 5000 }, async () => {
+test("NATS client and router finish active and buffered work before draining a shared connection", { timeout: 5000 }, async () => {
   class Service {}
   class Controller {
     onModuleDestroy() {
@@ -145,16 +145,20 @@ test("NATS client and router finish active work before draining a shared connect
       return {
         async *[Symbol.asyncIterator]() {
           if (subject.endsWith(".scatter")) return
-          yield { data: codec.encode({}), reply: "reply" }
+          yield { data: codec.encode(1), reply: "first-reply" }
+          yield { data: codec.encode(2), reply: "second-reply" }
           await unsubscribed.promise
+        },
+        async drain() {
+          unsubscribed.resolve()
         },
         unsubscribe() {
           unsubscribed.resolve()
         }
       }
     },
-    publish() {
-      events.push("reply")
+    publish(reply: string) {
+      events.push(reply)
     },
     async drain() {
       events.push("connection drained")
@@ -185,6 +189,6 @@ test("NATS client and router finish active work before draining a shared connect
     released.resolve()
     await Promise.all([firstClose, secondClose, routerClosed])
   }
-  assert.equal(events[0], "reply")
-  assert.deepEqual(events.slice(1).sort(), ["connection drained", "router destroyed"])
+  assert.deepEqual(events.slice(0, 2), ["first-reply", "second-reply"])
+  assert.deepEqual(events.slice(2).sort(), ["connection drained", "router destroyed"])
 })

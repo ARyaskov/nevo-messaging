@@ -166,7 +166,7 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
           const active = new Set<Promise<void>>()
           try {
             for await (const msg of sub) {
-              if (stop.signal.aborted) break
+              if (deadlineReached) break
               if (concurrency === 1) {
                 await handleMessage(msg)
                 continue
@@ -203,14 +203,23 @@ export function NatsSignalRouter(serviceType: Type<any> | Type<any>[], options?:
           (stopping ??= (async () => {
             const deadline = performance.now() + Math.min(timeoutMs, shutdownTimeoutMs)
             stop.abort()
-            for (const sub of subscriptions) {
-              subscriptions.delete(sub)
+            // Withdraw subscriptions from the broker and keep reading messages
+            // already delivered to their iterators while handlers free slots.
+            const draining = [...subscriptions].map(async (sub) => {
               try {
+                await sub.drain()
+              } catch {
                 sub.unsubscribe()
-              } catch {}
+              }
+            })
+            deadlineReached = !(await waitForNatsDrain(Promise.all([pumps, ...draining]), deadline - performance.now()))
+            if (deadlineReached) {
+              logger.warn({ event: "nats.router.shutdown_timeout", topic: eventPattern })
+              for (const sub of subscriptions) {
+                subscriptions.delete(sub)
+                sub.unsubscribe()
+              }
             }
-            deadlineReached = !(await waitForNatsDrain(pumps, deadline - performance.now()))
-            if (deadlineReached) logger.warn({ event: "nats.router.shutdown_timeout", topic: eventPattern })
             unregister()
             if (ownsConnection) await drainNatsConnection(nc, deadline - performance.now())
           })())
