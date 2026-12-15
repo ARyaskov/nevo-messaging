@@ -37,6 +37,38 @@ test("outbox falls back to per-record emit when batch missing", async () => {
   assert.equal(single, 3)
 })
 
+test("outbox limits concurrent independent sends and coalesces simultaneous flushes", async () => {
+  const store = new InMemoryOutboxStore()
+  const canSend = Promise.withResolvers<void>()
+  const reachedLimit = Promise.withResolvers<void>()
+  let sends = 0
+  let active = 0
+  let peak = 0
+  const publisher = {
+    emit: async () => {
+      sends++
+      active++
+      peak = Math.max(peak, active)
+      if (active === 2) reachedLimit.resolve()
+      await canSend.promise
+      active--
+    }
+  }
+  const outbox = new Outbox(store, publisher, { independentConcurrency: 2 })
+  for (let i = 0; i < 5; i++) await outbox.enqueue("svc", `m${i}`, {})
+  const first = outbox.flushOnce()
+  const second = outbox.flushOnce()
+  await reachedLimit.promise
+  assert.equal(sends, 2)
+  canSend.resolve()
+  assert.deepEqual(await Promise.all([first, second]), [
+    { published: 5, failed: 0 },
+    { published: 5, failed: 0 }
+  ])
+  assert.equal(sends, 5)
+  assert.equal(peak, 2)
+})
+
 test("outbox batch failure marks all records failed", async () => {
   const store = new InMemoryOutboxStore()
   const publisher = {

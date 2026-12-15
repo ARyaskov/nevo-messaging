@@ -1,4 +1,4 @@
-import type { OutboxStore, OutboxRecord, OutboxMarkResult } from "./outbox"
+import type { OutboxStore, OutboxRecord, OutboxMarkResult, OutboxUpdate } from "./outbox"
 import type { InboxClaim, InboxStore, InboxStoreMarkSeenOptions } from "./inbox"
 import type { SagaStore, SagaSnapshot } from "./saga"
 import type { EventStore, DomainEvent, EventStoreReadRange } from "./event-store"
@@ -148,6 +148,37 @@ export class PgOutboxStore implements OutboxStore {
       return { owned: false, status: "pending", attempts: 0 }
     }
     return { owned: true, status: row.status as OutboxRecord["status"], attempts: row.attempts }
+  }
+
+  async markBatch(updates: readonly OutboxUpdate[], maxAttempts: number): Promise<OutboxMarkResult[]> {
+    if (updates.length === 0) return []
+    const res = await this.client.query<{ id: string; status: OutboxRecord["status"]; attempts: number }>(
+      `UPDATE ${this.table} AS o
+          SET status = CASE
+                         WHEN u.error IS NULL THEN 'published'
+                         WHEN o.attempts + 1 >= $4 THEN 'failed'
+                         ELSE 'pending'
+                       END,
+              published_at = CASE WHEN u.error IS NULL THEN NOW() ELSE o.published_at END,
+              attempts = CASE WHEN u.error IS NULL THEN o.attempts ELSE o.attempts + 1 END,
+              last_error = COALESCE(u.error, o.last_error),
+              claimed_at = CASE WHEN u.error IS NULL THEN o.claimed_at ELSE NULL END,
+              claimed_by = CASE WHEN u.error IS NULL THEN o.claimed_by ELSE NULL END
+         FROM unnest($1::text[], $2::text[]) AS u(id, error)
+        WHERE o.id = u.id AND o.claimed_by = $3 AND o.status = 'pending'
+        RETURNING o.id, o.status, o.attempts`,
+      [updates.map((u) => u.id), updates.map((u) => (u.published ? null : u.error.slice(0, 4000))), this.workerId, maxAttempts]
+    )
+    const byId = new Map(res.rows.map((row) => [row.id, row]))
+    if (byId.size < updates.length) {
+      this.logger.warn({ worker: this.workerId, updated: byId.size, requested: updates.length }, "Outbox batch included unowned or finalized records")
+    }
+    return updates.map(({ id, published }) => {
+      const row = byId.get(id)
+      return row
+        ? { owned: true, status: row.status, attempts: row.attempts }
+        : { owned: false, status: published ? "published" : "pending", attempts: 0 }
+    })
   }
 
   async listPending(limit: number): Promise<OutboxRecord[]> {

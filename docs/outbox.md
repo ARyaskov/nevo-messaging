@@ -69,21 +69,29 @@ await outbox.enqueue("orders", "order.shipped", { id }, { tx, partitionKey: `ord
 
 ### Background drain
 
-`outbox.start()` runs an interval timer that calls `flushOnce()`:
+`outbox.start()` polls for pending records. After publishing every record in a pass, it starts another pass immediately. PostgreSQL can advance a busy partition through several heads between idle polls, while a failed predecessor still blocks its partition.
+
+- `intervalMs` sets the idle and retry polling interval. The default is 1000 ms.
+- Set `maxIdleIntervalMs` above `intervalMs` to double the delay on consecutive empty polls up to that cap. Any work or failure resets the delay. This is disabled by default.
+- `drainBudgetMs` sets how long a successful burst can run before yielding. The default is 100 ms. A burst also yields after 32 passes. Set the budget to zero for interval-only polling.
+- `independentConcurrency` limits simultaneous unkeyed sends when the publisher has no batch method. The default is 8. Keyed records still publish serially per key.
+- `PgOutboxStore` applies the independent records' success and failure statuses in one SQL update per pass. The update checks that the worker still owns each record.
+
+Call `flushOnce()` directly to process one pass:
 
 ```ts
 const { published, failed } = await outbox.flushOnce()
 ```
 
-You can call `flushOnce()` directly (e.g. from a request handler that wants synchronous delivery on the happy path).
+Overlapping calls to `flushOnce()` and the background poll share the active pass.
 
 ### Shutdown
 
 ```ts
-await outbox.stop()
+outbox.stop()
 ```
 
-Pair with [graceful shutdown](./graceful-shutdown.md) so the loop drains before the process exits.
+Stopping cancels future polling. Keep the publisher and database available while the current pass settles.
 
 ## Record lifecycle
 
@@ -166,6 +174,8 @@ interface OutboxStore {
   markPublished(id: string): Promise<OutboxMarkResult>
   // Honors maxAttempts and returns the resulting status; owned=false if stolen.
   markFailed(id: string, error: string, maxAttempts: number): Promise<OutboxMarkResult>
+  // Optional bulk update for independent records. Results follow input order.
+  markBatch?(updates: readonly OutboxUpdate[], maxAttempts: number): Promise<OutboxMarkResult[]>
   listPending(limit: number): Promise<OutboxRecord[]>
 }
 ```

@@ -25,6 +25,8 @@ export interface OutboxMarkResult {
   attempts: number
 }
 
+export type OutboxUpdate = { id: string; published: true } | { id: string; published: false; error: string }
+
 export interface OutboxStore {
   /** Persist a pending record. Pass `tx` to write it in the same transaction as the business change; see {@link withOutboxTransaction}. */
   save(record: OutboxRecord, tx?: unknown): Promise<void>
@@ -32,6 +34,8 @@ export interface OutboxStore {
   markPublished(id: string): Promise<OutboxMarkResult>
   /** Record a failed attempt; parks as `failed` once `attempts >= maxAttempts`, else leaves `pending`. Returns `owned: false` if the claim was stolen. */
   markFailed(id: string, error: string, maxAttempts: number): Promise<OutboxMarkResult>
+  /** Apply independent publish outcomes in one call and return results in input order. */
+  markBatch?(updates: readonly OutboxUpdate[], maxAttempts: number): Promise<OutboxMarkResult[]>
   listPending(limit: number): Promise<OutboxRecord[]>
 }
 
@@ -158,14 +162,33 @@ export interface OutboxPublisher {
   emitBatch?(items: OutboxEmitItem[]): Promise<OutboxBatchResult[] | void>
 }
 
+export interface OutboxOptions {
+  batch?: number
+  intervalMs?: number
+  maxIdleIntervalMs?: number
+  maxAttempts?: number
+  partitionConcurrency?: number
+  /** Maximum simultaneous sends for unkeyed records without a batch publisher. */
+  independentConcurrency?: number
+  /** Work for this long before yielding to the event loop during a backlog. Set to 0 for interval-only polling. */
+  drainBudgetMs?: number
+}
+
+interface FlushResult {
+  published: number
+  failed: number
+  empty: boolean
+  allPublished: boolean
+}
+
 export class Outbox {
   private timer?: NodeJS.Timeout
   private generation?: symbol
-  private activeFlush?: Promise<{ published: number; failed: number }>
+  private activeFlush?: Promise<FlushResult>
   constructor(
     private readonly store: OutboxStore,
     private readonly publisher: OutboxPublisher,
-    private readonly opts: { batch?: number; intervalMs?: number; maxAttempts?: number; partitionConcurrency?: number } = {}
+    private readonly opts: OutboxOptions = {}
   ) {}
 
   /** Append an event to the outbox. Pass `opts.tx` to enlist the write in your business transaction; see {@link withOutboxTransaction}. */
@@ -188,10 +211,24 @@ export class Outbox {
   }
 
   async flushOnce(): Promise<{ published: number; failed: number }> {
+    const { published, failed } = await this.flush()
+    return { published, failed }
+  }
+
+  private flush(): Promise<FlushResult> {
+    if (this.activeFlush) return this.activeFlush
+    const active = this.flushBatch().finally(() => {
+      if (this.activeFlush === active) this.activeFlush = undefined
+    })
+    this.activeFlush = active
+    return active
+  }
+
+  private async flushBatch(): Promise<FlushResult> {
     const batch = this.opts.batch ?? 50
     const maxAttempts = this.opts.maxAttempts ?? 5
     const pending = await this.store.listPending(batch)
-    if (pending.length === 0) return { published: 0, failed: 0 }
+    if (pending.length === 0) return { published: 0, failed: 0, empty: true, allPublished: false }
 
     const { ordered, independent } = partitionRecords(pending)
     let published = 0
@@ -211,34 +248,33 @@ export class Outbox {
       }
     }
 
-    return { published, failed }
+    return { published, failed, empty: false, allPublished: published === pending.length }
   }
 
   private async relayIndependent(records: OutboxRecord[], maxAttempts: number): Promise<{ published: number; failed: number }> {
-    let published = 0
-    let failed = 0
-
+    let updates: OutboxUpdate[]
     if (records.length > 1 && this.publisher.emitBatch) {
       const results = await this.callEmitBatch(records)
-      for (let i = 0; i < records.length; i++) {
+      updates = records.map(({ id }, i) => {
         const res = results ? (results[i] ?? { ok: false, error: "emitBatch returned no result for this item" }) : { ok: true }
-        if (res.ok) {
-          if ((await this.store.markPublished(records[i].id)).owned) published++
-        } else {
-          const mark = await this.store.markFailed(records[i].id, res.error ?? "emitBatch reported failure", maxAttempts)
-          if (mark.owned && mark.status === "failed") failed++
-        }
-      }
-      return { published, failed }
+        return res.ok ? { id, published: true } : { id, published: false, error: res.error ?? "emitBatch reported failure" }
+      })
+    } else {
+      const concurrency = this.opts.independentConcurrency ?? 8
+      updates = await mapLimit(records, Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 8, async (record) =>
+        this.emitRecord(record)
+      )
     }
 
-    for (const rec of records) {
-      try {
-        await this.publisher.emit(rec.serviceName, rec.method, rec.params, { idempotencyKey: rec.id })
-        if ((await this.store.markPublished(rec.id)).owned) published++
-      } catch (err: any) {
-        const mark = await this.store.markFailed(rec.id, err?.message ?? String(err), maxAttempts)
-        if (mark.owned && mark.status === "failed") failed++
+    const marks = this.store.markBatch ? await this.store.markBatch(updates, maxAttempts) : []
+    let published = 0
+    let failed = 0
+    for (let i = 0; i < updates.length; i++) {
+      const update = updates[i]
+      const mark = this.store.markBatch ? marks[i] : await this.markRecord(update, maxAttempts)
+      if (mark?.owned) {
+        if (mark.status === "published") published++
+        if (mark.status === "failed") failed++
       }
     }
     return { published, failed }
@@ -248,17 +284,27 @@ export class Outbox {
     let published = 0
     let failed = 0
     for (const rec of records) {
-      try {
-        await this.publisher.emit(rec.serviceName, rec.method, rec.params, { partitionKey: rec.partitionKey, idempotencyKey: rec.id })
-        if ((await this.store.markPublished(rec.id)).owned) published++
-      } catch (err: any) {
-        const mark = await this.store.markFailed(rec.id, err?.message ?? String(err), maxAttempts)
-        if (mark.owned && mark.status === "failed") failed++
-        // Halt the partition so later records can't overtake this one on retry.
-        break
-      }
+      const outcome = await this.emitRecord(rec)
+      const mark = await this.markRecord(outcome, maxAttempts)
+      if (!mark.owned) break
+      if (mark.status === "published") published++
+      if (mark.status === "failed") failed++
+      if (!outcome.published) break
     }
     return { published, failed }
+  }
+
+  private async emitRecord(rec: OutboxRecord): Promise<OutboxUpdate> {
+    try {
+      await this.publisher.emit(rec.serviceName, rec.method, rec.params, { partitionKey: rec.partitionKey, idempotencyKey: rec.id })
+      return { id: rec.id, published: true }
+    } catch (err) {
+      return { id: rec.id, published: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  private markRecord(update: OutboxUpdate, maxAttempts: number): Promise<OutboxMarkResult> {
+    return update.published ? this.store.markPublished(update.id) : this.store.markFailed(update.id, update.error, maxAttempts)
   }
 
   private async callEmitBatch(records: OutboxRecord[]): Promise<OutboxBatchResult[] | null> {
@@ -283,21 +329,28 @@ export class Outbox {
     const generation = Symbol()
     this.generation = generation
     const intervalMs = this.opts.intervalMs ?? 1000
-    // Self-scheduling loop so a flush that outlasts the interval can't overlap the next.
+    const maxIdleMs = Math.max(intervalMs, this.opts.maxIdleIntervalMs ?? intervalMs)
+    let pollMs = intervalMs
+    const budgetMs = this.opts.drainBudgetMs ?? 100
     const loop = async () => {
       if (this.generation !== generation) return
       const startedAt = performance.now()
-      const flush = (this.activeFlush ??= this.flushOnce())
+      let backlog: boolean
       try {
-        await flush
+        let passes = 0
+        do {
+          const result = await this.flush()
+          pollMs = result.empty && passes === 0 ? Math.min(pollMs * 2, maxIdleMs) : intervalMs
+          backlog = result.allPublished && budgetMs > 0
+          passes++
+        } while (backlog && this.generation === generation && passes < 32 && performance.now() - startedAt < budgetMs)
       } catch {
-        // swallow: a failed flush must not stop the loop
-      } finally {
-        if (this.activeFlush === flush) this.activeFlush = undefined
+        pollMs = intervalMs
+        backlog = false
       }
       if (this.generation !== generation) return
       const elapsed = performance.now() - startedAt
-      const delay = Math.max(0, intervalMs - elapsed)
+      const delay = backlog ? 0 : Math.max(0, pollMs - elapsed)
       this.timer = setTimeout(loop, delay)
       if (typeof this.timer.unref === "function") this.timer.unref()
     }
