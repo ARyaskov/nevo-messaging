@@ -73,8 +73,16 @@ jobs:
     if: needs.package.outputs.publish == 'true'
     uses: ./.github/workflows/integration.yml
 
+  rust-interop:
+    needs: package
+    if: needs.package.outputs.publish == 'true'
+    uses: ./.github/workflows/rust-interop.yml
+    with:
+      artifact: ${{ needs.package.outputs.artifact }}
+      checksum: ${{ needs.package.outputs.checksum }}
+
   publish:
-    needs: [package, checks, integration]
+    needs: [package, checks, integration, rust-interop]
     if: needs.package.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

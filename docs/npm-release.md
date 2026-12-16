@@ -13,6 +13,25 @@ Integration tests use disposable PostgreSQL, Kafka, Redis, JetStream and
 etcd instances. CI also runs CodeQL, Gitleaks and a dependency review on pull
 requests. The review reports failures in the check summary.
 
+## Rust interoperability
+
+Before each new npm publication, [Rust interoperability](../.github/workflows/rust-interop.yml)
+checks the SHA-256 of the exact tarball passed to the publishing job. It runs
+the [Rust 2.8.1 interoperability test](https://github.com/ARyaskov/nevo-messaging-rs/blob/5b240b2658aa31880e43de434d4f67e51e45e283/tests/interop.rs)
+against that unpacked package on a live NATS server. Node.js and Rust each act
+as client and server. The test covers RPC, events, scatter replies, contract
+discovery, errors, idempotency, MessagePack, JSON and compression.
+
+A failed or skipped exchange blocks publication. A duplicate tag or release
+event for an identical published archive skips the checks and the upload.
+To test a branch without publishing, open **Rust interoperability** in
+GitHub Actions and select **Run workflow**. This builds a fresh archive from
+the selected revision and exercises the same download and checksum checks.
+When updating the Rust baseline, review the pinned checkout, toolchain and
+test assertions together, then run the workflow manually.
+
+## Dependency audits
+
 The [audit workflow](../.github/workflows/audit.yml) checks the committed
 `pnpm-lock.yaml` against the [npm advisory database](https://pnpm.io/cli/audit).
 It runs through CI on Mondays and independently on the other six days.
