@@ -57,17 +57,18 @@ test("nextCronTick finds the next firing time", () => {
 
 // --- scheduler ---
 
-test("Scheduler.enqueueIn fires after the delay", async () => {
+test("Scheduler.enqueueIn fires after the delay", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 })
   const scheduler = new Scheduler({ pollIntervalMs: 20 })
   let fired = 0
   scheduler.registerHandler("ping", () => {
     fired++
   })
   await scheduler.enqueueIn("ping", { hello: "world" }, 30)
-  // Not yet due.
+  t.mock.timers.tick(29)
   await scheduler.flushOnce()
   assert.equal(fired, 0)
-  await new Promise((r) => setTimeout(r, 50))
+  t.mock.timers.tick(1)
   await scheduler.flushOnce()
   assert.equal(fired, 1)
 })
