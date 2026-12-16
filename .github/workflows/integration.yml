@@ -83,6 +83,6 @@ jobs:
         env:
           NEVO_TEST_REDIS_CONTAINER: ${{ job.services.redis.id }}
         run: |
-          node --import tsx --test test/{inbox-pg-exactly-once,inbox-dedupe-pending,lease-ownership,outbox-pg-partitions,idempotency-etcd-live,idempotency-redis-live,request-deadline,kafka-delivery.integration,jetstream-shutdown.integration}.test.ts
+          node --import tsx --test test/{inbox-pg-exactly-once,inbox-dedupe-pending,lease-ownership,outbox-pg-partitions,idempotency-etcd-live,idempotency-redis-live,request-deadline,kafka-delivery.integration,jetstream-shutdown.integration,nats-router-shutdown.integration}.test.ts
       - name: Check benchmark workloads
         run: pnpm benchmark --smoke
