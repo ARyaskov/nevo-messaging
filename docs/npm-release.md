@@ -55,8 +55,8 @@ A release uses the version in the archive and does not bump it.
 
 | Package version | Accepted tags | npm channel |
 | --- | --- | --- |
-| `2.8.0` | `v2.8.0` or `2.8.0` | `latest` |
-| `2.8.0-rc.1` | `v2.8.0-rc.1` or `2.8.0-rc.1` | `next` |
+| `2.8.1` | `v2.8.1` or `2.8.1` | `latest` |
+| `2.8.1-rc.1` | `v2.8.1-rc.1` or `2.8.1-rc.1` | `next` |
 
 For a prerelease, use a prerelease version before pushing the tag. The
 GitHub prerelease checkbox alone cannot redirect a previous tag push.
